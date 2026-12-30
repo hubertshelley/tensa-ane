@@ -1,0 +1,5 @@
+/target
+/tensa-data
+**/*.rs.bk
+.DS_Store
+*.log

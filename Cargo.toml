@@ -1,0 +1,48 @@
+[workspace]
+members = [
+    "crates/ane",
+    "crates/qwen4-ane",
+    "apps/cli",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+axum = { version = "0.8.9", features = ["macros"] }
+blake3 = "1.8"
+cc = "1.2"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+flume = "0.12.0"
+futures-util = "0.3.32"
+half = { version = "2.7.1", features = ["serde"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "signal", "net"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+
+# Upstream tensa v0.18.0 crates (zero local path dependencies).
+tensa-core = "0.18.0"
+tensa-metal = "0.18.0"
+tensa-qwen4-backend = "0.18.0"
+tensa-qwen4 = "0.18.0"
+tensa-runtime = "0.18.0"
+tensa-server = { version = "0.18.0", default-features = false }
+tensa-server-builtins = { version = "0.18.0", default-features = false }
+tensa-studio = "0.18.0"
+
+# Workspace internal crates
+tensa-ane = { version = "0.1.0", path = "crates/ane" }
+tensa-qwen4-ane = { version = "0.1.0", path = "crates/qwen4-ane" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

@@ -1,0 +1,45 @@
+[package]
+name = "tensa-ane-cli"
+description = "Standalone Qwen4 ANE+Metal server and prefill benchmark host built on tensa"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tensa-ane"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+clap.workspace = true
+flume.workspace = true
+futures-util.workspace = true
+half.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensa-qwen4.workspace = true
+tensa-qwen4-ane.workspace = true
+tensa-qwen4-backend.workspace = true
+tensa-runtime.workspace = true
+tensa-server.workspace = true
+tensa-server-builtins = { workspace = true, features = ["qwen4"] }
+tensa-studio.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }
+
+[lints.clippy]
+dbg_macro = "warn"
+expect_used = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
