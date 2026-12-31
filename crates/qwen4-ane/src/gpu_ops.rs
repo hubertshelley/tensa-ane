@@ -110,12 +110,9 @@ pub(super) fn encode_mixer_core_unit(
             )?;
         }
         batch.barrier()?;
+        // `tensa-qwen4 >= 0.20.1` terminates both GDN and QSA branches inside
+        // `encode_mixer_core` with a compute barrier, so `scratch.attn_gated` is ready to read.
         ctx.encode_mixer_core(batch, layer_idx, S as u32, cache, scratch)?;
-        if is_qsa {
-            // `Qwen4PrefillContext::encode_mixer_core` terminates GDN with a barrier, whereas
-            // `encode_qsa_core_from_in_proj` ends on SDPA without a trailing barrier.
-            batch.barrier()?;
-        }
         let gated_dst = mlp_in_zc
             .metal_buffer()
             .slice(h1_inj_bytes, V * ane_s * 2)?;

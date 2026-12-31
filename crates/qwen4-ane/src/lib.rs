@@ -24,6 +24,52 @@ use std::{
 
 use serde::Serialize;
 
+const MIB: u64 = 1024 * 1024;
+
+/// Approximate Metal-wired unified-memory buffers allocated by `tensa-qwen4-ane`
+/// (zero-copy `IOSurface` slots + `h_window` + disjoint `S=1024` scratch: `~454 MiB`).
+///
+/// The remaining compiled ANE weights (`~3.56 GiB` FP16 / `~1.78 GiB` Int8) are managed by
+/// `aned` in unified RAM rather than Metal's `MTLResidencySet` wired working set.
+pub const ANE_METAL_BUFFER_BYTES: u64 = 460 * MIB;
+
+/// Approximate unified-memory footprint of 40-layer lossless FP16 ANE handles, zero-copy
+/// `IOSurface` slots, and disjoint `S=1024` scratch buffers (`~3.56 GiB` weights + `~0.45 GiB`
+/// buffers).
+pub const ANE_FP16_FOOTPRINT_BYTES: u64 = 4_100 * MIB;
+
+/// Approximate unified-memory footprint of 40-layer per-channel INT8 ANE handles, zero-copy
+/// `IOSurface` slots, and disjoint `S=1024` scratch buffers (`~1.78 GiB` weights + `~0.45 GiB`
+/// buffers).
+pub const ANE_INT8_FOOTPRINT_BYTES: u64 = 2_300 * MIB;
+
+/// Preferred cooperative solo prefill window budget (in 512-token chunks) returned by
+/// `PrefillAccelerator::preferred_solo_window_chunks()` (`8 * 512 = 4,096` tokens, activating
+/// the zero-bubble 3-slot pipeline on both `S=1024` and `S=512` modes).
+pub const PREFERRED_SOLO_WINDOW_CHUNKS: usize = 8;
+
+/// Returns the estimated additional unified-memory footprint (in bytes) for an active
+/// `tensa-qwen4-ane` accelerator identified by `Qwen4Model::prefill_accelerator_name()`.
+#[must_use]
+pub fn estimated_ane_memory_bytes(accelerator_name: Option<&str>) -> u64 {
+    match accelerator_name {
+        Some(name) if name.starts_with("ane-fp16-") => ANE_FP16_FOOTPRINT_BYTES,
+        Some(name) if name.starts_with("ane-int8-") => ANE_INT8_FOOTPRINT_BYTES,
+        _ => 0,
+    }
+}
+
+/// Returns the upper-bound ANE overhead (in bytes) for a configured [`AnePrefillPolicy`] before
+/// model load completes (used for `tensa-runtime` pre-load budget accounting).
+#[must_use]
+pub const fn estimated_policy_memory_bytes(policy: AnePrefillPolicy) -> u64 {
+    match policy {
+        AnePrefillPolicy::Auto | AnePrefillPolicy::Fp16 => ANE_FP16_FOOTPRINT_BYTES,
+        AnePrefillPolicy::Int8 => ANE_INT8_FOOTPRINT_BYTES,
+        AnePrefillPolicy::Off => 0,
+    }
+}
+
 /// Live thread-safe telemetry and coordination primitives shared between the ANE high-speed lane
 /// and any concurrent GPU regular lanes running against the same `Arc<Qwen4Model>`.
 #[derive(Debug, Default)]
@@ -160,6 +206,9 @@ mod macos_impl {
         DirectClient, DirectModel, DirectRequest, DirectSurface, DirectZeroCopySurface,
         merge_mil_text_program,
     };
+    use tensa_core::{
+        CrossProcessMemoryGuard, MemoryPolicy, MemoryPressure, MemoryTelemetry, format_gib,
+    };
     use tensa_metal::{MetalBuffer, MetalContext, MetalResidencySet};
     use tensa_qwen4::engine::{
         DefaultBackend, EngineError, ModelCache, ModelLoadOptions, PendingPrefillAccelerator,
@@ -171,7 +220,8 @@ mod macos_impl {
     };
 
     use super::{
-        AneLaneTelemetry, AnePrefillPolicy,
+        ANE_FP16_FOOTPRINT_BYTES, ANE_INT8_FOOTPRINT_BYTES, ANE_METAL_BUFFER_BYTES,
+        AneLaneTelemetry, AnePrefillPolicy, PREFERRED_SOLO_WINDOW_CHUNKS,
         kernels::HeteroPipelines,
         mil_graphs::{build_attn_pre_func, build_mlp_pre_func, checkpoint_fingerprint},
     };
@@ -210,6 +260,36 @@ mod macos_impl {
                 Self::Fp16 => "fp16",
                 Self::Int8 => "int8",
             }
+        }
+
+        pub(super) const fn footprint_bytes(self) -> u64 {
+            match self {
+                Self::Fp16 => ANE_FP16_FOOTPRINT_BYTES,
+                Self::Int8 => ANE_INT8_FOOTPRINT_BYTES,
+            }
+        }
+    }
+
+    fn ple_disk_from_env() -> bool {
+        std::env::var("TENSA_PLE_DISK").is_ok_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+    }
+
+    fn estimate_qwen4_weight_bytes(repo: &SafetensorsRepo, ple_disk: bool) -> u64 {
+        let total = repo.total_payload_bytes();
+        if ple_disk {
+            let ple_bytes = repo
+                .tensor_names()
+                .filter(|n| n.contains("ple") || n.contains("ngram"))
+                .filter_map(|n| repo.meta(n).map(|m| m.len_bytes as u64))
+                .fold(0_u64, u64::saturating_add);
+            total.saturating_sub(ple_bytes)
+        } else {
+            total
         }
     }
 
@@ -399,11 +479,139 @@ mod macos_impl {
         }
     }
 
-    fn resolve_weight_mode(
+    fn select_weight_mode_with_telemetry(
+        eff: AnePrefillPolicy,
+        recommended_working_set_bytes: u64,
+        telemetry: Option<MemoryTelemetry>,
+        peer_reserved_bytes: u64,
+        qwen4_weight_bytes: u64,
+        guard_enabled: bool,
+        mem_policy: &MemoryPolicy,
+    ) -> Result<WeightMode> {
+        if guard_enabled && let Some(tel) = telemetry {
+            if tel.pressure >= MemoryPressure::Warning {
+                return Err(EngineError::InvalidConfig(format!(
+                    "ANE prefill skipped under macOS memory pressure ({})",
+                    tel.pressure
+                )));
+            }
+            let ram_avail = tel
+                .available_bytes
+                .saturating_sub(mem_policy.os_reserve_bytes(tel.total_bytes))
+                .saturating_sub(peer_reserved_bytes);
+            let wired_avail = mem_policy
+                .wired_headroom_bytes(&tel)
+                .saturating_sub(peer_reserved_bytes);
+            let qwen4_remaining = qwen4_weight_bytes.saturating_sub(tel.device_allocated_bytes);
+            let metal_needed = qwen4_remaining.saturating_add(ANE_METAL_BUFFER_BYTES);
+            return match eff {
+                AnePrefillPolicy::Off => {
+                    Err(EngineError::InvalidConfig("ANE prefill disabled".to_owned()))
+                }
+                AnePrefillPolicy::Fp16 => {
+                    mem_policy
+                        .check_alloc(
+                            &tel,
+                            ANE_FP16_FOOTPRINT_BYTES,
+                            peer_reserved_bytes,
+                            "tensa-qwen4-ane::fp16",
+                        )
+                        .map_err(|e| EngineError::InvalidConfig(e.to_string()))?;
+                    Ok(WeightMode::Fp16)
+                }
+                AnePrefillPolicy::Int8 => {
+                    mem_policy
+                        .check_alloc(
+                            &tel,
+                            ANE_INT8_FOOTPRINT_BYTES,
+                            peer_reserved_bytes,
+                            "tensa-qwen4-ane::int8",
+                        )
+                        .map_err(|e| EngineError::InvalidConfig(e.to_string()))?;
+                    Ok(WeightMode::Int8)
+                }
+                AnePrefillPolicy::Auto => {
+                    if recommended_working_set_bytes < AUTO_INT8_MIN_WORKING_SET {
+                        return Err(EngineError::InvalidConfig(format!(
+                            "ANE prefill auto-skipped: recommended working set {} < 24 GiB",
+                            format_gib(recommended_working_set_bytes)
+                        )));
+                    }
+                    if metal_needed > wired_avail {
+                        return Err(EngineError::InvalidConfig(format!(
+                            "ANE prefill auto-skipped: Metal wired headroom {} < required {} \
+                             (Qwen4 {} + ANE IOSurfaces {})",
+                            format_gib(wired_avail),
+                            format_gib(metal_needed),
+                            format_gib(qwen4_remaining),
+                            format_gib(ANE_METAL_BUFFER_BYTES)
+                        )));
+                    }
+                    let need_fp16 = qwen4_remaining.saturating_add(ANE_FP16_FOOTPRINT_BYTES);
+                    let need_int8 = qwen4_remaining.saturating_add(ANE_INT8_FOOTPRINT_BYTES);
+                    if recommended_working_set_bytes >= AUTO_FP16_MIN_WORKING_SET {
+                        if need_fp16 <= ram_avail {
+                            Ok(WeightMode::Fp16)
+                        } else if need_int8 <= ram_avail {
+                            tracing::warn!(
+                                safe_ram_available = %format_gib(ram_avail),
+                                needed_fp16 = %format_gib(need_fp16),
+                                needed_int8 = %format_gib(need_int8),
+                                "stepping down ANE policy from fp16 to int8 to preserve unified memory headroom"
+                            );
+                            Ok(WeightMode::Int8)
+                        } else {
+                            Err(EngineError::InvalidConfig(format!(
+                                "ANE prefill auto-skipped: live safe RAM {} < required {} \
+                                 (Qwen4 {} + ANE Int8 {})",
+                                format_gib(ram_avail),
+                                format_gib(need_int8),
+                                format_gib(qwen4_remaining),
+                                format_gib(ANE_INT8_FOOTPRINT_BYTES)
+                            )))
+                        }
+                    } else if need_int8 <= ram_avail {
+                        Ok(WeightMode::Int8)
+                    } else {
+                        Err(EngineError::InvalidConfig(format!(
+                            "ANE prefill auto-skipped: live safe RAM {} < required {} \
+                             (Qwen4 {} + ANE Int8 {})",
+                            format_gib(ram_avail),
+                            format_gib(need_int8),
+                            format_gib(qwen4_remaining),
+                            format_gib(ANE_INT8_FOOTPRINT_BYTES)
+                        )))
+                    }
+                }
+            };
+        }
+
+        match eff {
+            AnePrefillPolicy::Off => {
+                Err(EngineError::InvalidConfig("ANE prefill disabled".to_owned()))
+            }
+            AnePrefillPolicy::Fp16 => Ok(WeightMode::Fp16),
+            AnePrefillPolicy::Int8 => Ok(WeightMode::Int8),
+            AnePrefillPolicy::Auto => {
+                if recommended_working_set_bytes >= AUTO_FP16_MIN_WORKING_SET {
+                    Ok(WeightMode::Fp16)
+                } else if recommended_working_set_bytes >= AUTO_INT8_MIN_WORKING_SET {
+                    Ok(WeightMode::Int8)
+                } else {
+                    Err(EngineError::InvalidConfig(format!(
+                        "ANE prefill auto-skipped: recommended working set {} GiB < 24 GiB",
+                        recommended_working_set_bytes / GIB
+                    )))
+                }
+            }
+        }
+    }
+
+    fn preflight_static_checks(
         policy: AnePrefillPolicy,
         tc: &TextConfig,
         opts: &ModelLoadOptions,
-    ) -> Result<WeightMode> {
+    ) -> Result<AnePrefillPolicy> {
         let eff = effective_policy(policy);
         if eff == AnePrefillPolicy::Off {
             return Err(EngineError::InvalidConfig("ANE prefill disabled by policy".to_owned()));
@@ -425,39 +633,12 @@ mod macos_impl {
                 "AppleNeuralEngine private classes/selectors unavailable on this host".to_owned(),
             ));
         }
-        match eff {
-            AnePrefillPolicy::Off => {
-                Err(EngineError::InvalidConfig("ANE prefill disabled".to_owned()))
-            }
-            AnePrefillPolicy::Fp16 => Ok(WeightMode::Fp16),
-            AnePrefillPolicy::Int8 => Ok(WeightMode::Int8),
-            AnePrefillPolicy::Auto => {
-                if opts.expert_cache_mib.is_some() {
-                    return Err(EngineError::InvalidConfig(
-                        "ANE prefill auto-skipped when expert slab cache is active".to_owned(),
-                    ));
-                }
-                let probe = MetalContext::open().map_err(|e| {
-                    EngineError::InvalidConfig(format!("failed to probe Metal device caps: {e}"))
-                })?;
-                if probe.caps().has_matrix_units {
-                    return Err(EngineError::InvalidConfig(
-                        "ANE prefill auto-skipped on Metal 4 NAX GPU".to_owned(),
-                    ));
-                }
-                let ws = probe.recommended_max_working_set_bytes();
-                if ws >= AUTO_FP16_MIN_WORKING_SET {
-                    Ok(WeightMode::Fp16)
-                } else if ws >= AUTO_INT8_MIN_WORKING_SET {
-                    Ok(WeightMode::Int8)
-                } else {
-                    Err(EngineError::InvalidConfig(format!(
-                        "ANE prefill auto-skipped: recommended working set {} GiB < 24 GiB",
-                        ws / GIB
-                    )))
-                }
-            }
+        if eff == AnePrefillPolicy::Auto && opts.expert_cache_mib.is_some() {
+            return Err(EngineError::InvalidConfig(
+                "ANE prefill auto-skipped when expert slab cache is active".to_owned(),
+            ));
         }
+        Ok(eff)
     }
 
     impl PrefillAcceleratorFactory<DefaultBackend> for AnePrefillFactory {
@@ -479,14 +660,44 @@ mod macos_impl {
             let opts = opts.clone();
 
             std::thread::spawn(move || {
-                let mode = resolve_weight_mode(policy, &tc, &opts)?;
+                let eff = preflight_static_checks(policy, &tc, &opts)?;
                 let cache_root = cache_root.ok_or_else(|| {
                     EngineError::InvalidConfig(
                         "unable to determine ANE cache directory (set HOME or TENSA_ANE_CACHE)"
                             .to_owned(),
                     )
                 })?;
+                let probe = MetalContext::open().map_err(|e| {
+                    EngineError::InvalidConfig(format!("failed to probe Metal device caps: {e}"))
+                })?;
+                if eff == AnePrefillPolicy::Auto && probe.caps().has_matrix_units {
+                    return Err(EngineError::InvalidConfig(
+                        "ANE prefill auto-skipped on Metal 4 NAX GPU".to_owned(),
+                    ));
+                }
+
                 let repo = SafetensorsRepo::open(&model_dir)?;
+                let ple_disk = opts.ple_disk || ple_disk_from_env();
+                let qwen4_weight_bytes = estimate_qwen4_weight_bytes(&repo, ple_disk);
+                let mem_telemetry = probe.memory_telemetry();
+                let peers = CrossProcessMemoryGuard::default().inspect_peers();
+                let mode = select_weight_mode_with_telemetry(
+                    eff,
+                    probe.recommended_max_working_set_bytes(),
+                    mem_telemetry,
+                    peers.total_peer_reserved_bytes,
+                    qwen4_weight_bytes,
+                    MemoryPolicy::is_enabled(),
+                    &MemoryPolicy::default(),
+                )?;
+                let _ane_load_reservation = CrossProcessMemoryGuard::default()
+                    .reserve(mem_telemetry.as_ref(), mode.footprint_bytes(), "qwen4-ane", None)
+                    .map_err(|e| {
+                        EngineError::InvalidConfig(format!(
+                            "ANE cross-process memory guard rejected load: {e}"
+                        ))
+                    })?;
+
                 let (root_pfx, fold_one) = detect_prefix_and_fold(&repo)?;
                 let accel = HeteroAneAccelerator::load_ane_handles(
                     &repo,
@@ -826,6 +1037,10 @@ mod macos_impl {
             self.min_units() * (self.ane_s / S)
         }
 
+        fn preferred_solo_window_chunks(&self) -> usize {
+            PREFERRED_SOLO_WINDOW_CHUNKS
+        }
+
         fn validate_model(&self, ctx: &Qwen4PrefillContext<'_, DefaultBackend>) -> Result<()> {
             if ctx.has_runtime_blocker() {
                 return Err(EngineError::InvalidConfig(
@@ -984,6 +1199,220 @@ mod macos_impl {
                 had_prev_chunk_h,
                 cancel,
             )
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::{estimated_ane_memory_bytes, estimated_policy_memory_bytes};
+
+        fn sample_telemetry(
+            total_gib: u64,
+            available_gib: u64,
+            wired_gib: u64,
+            wired_limit_gib: u64,
+            pressure: MemoryPressure,
+        ) -> MemoryTelemetry {
+            MemoryTelemetry {
+                total_bytes: total_gib * GIB,
+                available_bytes: available_gib * GIB,
+                wired_bytes: wired_gib * GIB,
+                wired_limit_bytes: wired_limit_gib * GIB,
+                device_allocated_bytes: 0,
+                recommended_working_set_bytes: wired_limit_gib * GIB,
+                pressure,
+                unified_memory: true,
+            }
+        }
+
+        #[test]
+        fn test_auto_selects_fp16_then_steps_down_to_int8_under_tight_headroom() {
+            let policy = MemoryPolicy::default();
+            let qwen4_disk_ple = 21 * GIB;
+
+            // Healthy 64 GiB M2 Max: safe_avail ~= 36.3 GiB >= 25.0 GiB -> FP16.
+            let healthy = sample_telemetry(64, 44, 6, 48, MemoryPressure::Normal);
+            assert_eq!(
+                select_weight_mode_with_telemetry(
+                    AnePrefillPolicy::Auto,
+                    48 * GIB,
+                    Some(healthy),
+                    0,
+                    qwen4_disk_ple,
+                    true,
+                    &policy,
+                )
+                .ok(),
+                Some(WeightMode::Fp16)
+            );
+
+            // Contended 64 GiB M2 Max: available 32 GiB -> safe_avail ~= 24.3 GiB:
+            // fits Qwen4 (21) + Int8 (~2.25) = 23.25 GiB, but not FP16 (~25.0 GiB) -> steps down!
+            let tight = sample_telemetry(64, 32, 6, 48, MemoryPressure::Normal);
+            assert_eq!(
+                select_weight_mode_with_telemetry(
+                    AnePrefillPolicy::Auto,
+                    48 * GIB,
+                    Some(tight),
+                    0,
+                    qwen4_disk_ple,
+                    true,
+                    &policy,
+                )
+                .ok(),
+                Some(WeightMode::Int8)
+            );
+
+            // Peer process already reserved 4 GiB -> safe_avail drops below 23.25 GiB -> skips.
+            assert!(
+                select_weight_mode_with_telemetry(
+                    AnePrefillPolicy::Auto,
+                    48 * GIB,
+                    Some(tight),
+                    4 * GIB,
+                    qwen4_disk_ple,
+                    true,
+                    &policy,
+                )
+                .is_err()
+            );
+
+            // macOS Warning pressure -> always skips even when bytes look plentiful.
+            let warned = sample_telemetry(64, 44, 6, 48, MemoryPressure::Warning);
+            assert!(
+                select_weight_mode_with_telemetry(
+                    AnePrefillPolicy::Auto,
+                    48 * GIB,
+                    Some(warned),
+                    0,
+                    qwen4_disk_ple,
+                    true,
+                    &policy,
+                )
+                .is_err()
+            );
+            assert!(
+                select_weight_mode_with_telemetry(
+                    AnePrefillPolicy::Fp16,
+                    48 * GIB,
+                    Some(warned),
+                    0,
+                    qwen4_disk_ple,
+                    true,
+                    &policy,
+                )
+                .is_err()
+            );
+
+            // Guard explicitly disabled -> honors static tiering.
+            assert_eq!(
+                select_weight_mode_with_telemetry(
+                    AnePrefillPolicy::Auto,
+                    48 * GIB,
+                    Some(warned),
+                    0,
+                    qwen4_disk_ple,
+                    false,
+                    &policy,
+                )
+                .ok(),
+                Some(WeightMode::Fp16)
+            );
+        }
+
+        #[test]
+        fn test_auto_36g_48g_and_wired_headroom_guards() {
+            let policy = MemoryPolicy::default();
+            let qwen4_disk_ple = 20 * GIB;
+            // Healthy 48 GiB Mac (working set 36 GiB, available 38 GiB, wired 6 GiB):
+            // ram_avail = 32.24 GiB >= 24.0 GiB, wired_headroom = 24.0 GiB >= 20.45 GiB -> FP16.
+            let mac48 = sample_telemetry(48, 38, 6, 36, MemoryPressure::Normal);
+            assert_eq!(
+                select_weight_mode_with_telemetry(
+                    AnePrefillPolicy::Auto,
+                    36 * GIB,
+                    Some(mac48),
+                    0,
+                    qwen4_disk_ple,
+                    true,
+                    &policy,
+                )
+                .ok(),
+                Some(WeightMode::Fp16)
+            );
+
+            // Healthy 36 GiB Mac (working set 27 GiB, available 29 GiB, wired 4 GiB):
+            // ram_avail = 24.68 GiB >= 22.25 GiB, wired_headroom = 21.0 GiB >= 20.45 GiB -> Int8.
+            let mac36 = sample_telemetry(36, 29, 4, 27, MemoryPressure::Normal);
+            assert_eq!(
+                select_weight_mode_with_telemetry(
+                    AnePrefillPolicy::Auto,
+                    27 * GIB,
+                    Some(mac36),
+                    0,
+                    qwen4_disk_ple,
+                    true,
+                    &policy,
+                )
+                .ok(),
+                Some(WeightMode::Int8)
+            );
+
+            // Heavily wired 64 GiB Mac (wired 28 GiB, wired_reserve 2 GiB -> headroom 18 GiB
+            // < 20.45 GiB) -> skip even when general RAM looks plentiful.
+            let wired_tight = sample_telemetry(64, 40, 28, 48, MemoryPressure::Normal);
+            assert!(
+                select_weight_mode_with_telemetry(
+                    AnePrefillPolicy::Auto,
+                    48 * GIB,
+                    Some(wired_tight),
+                    0,
+                    qwen4_disk_ple,
+                    true,
+                    &policy,
+                )
+                .is_err()
+            );
+
+            // 16 GiB Mac (working set 12 GiB) -> auto-skipped.
+            let mac16 = sample_telemetry(16, 12, 2, 12, MemoryPressure::Normal);
+            assert!(
+                select_weight_mode_with_telemetry(
+                    AnePrefillPolicy::Auto,
+                    12 * GIB,
+                    Some(mac16),
+                    0,
+                    qwen4_disk_ple,
+                    true,
+                    &policy,
+                )
+                .is_err()
+            );
+        }
+
+        #[test]
+        fn test_estimated_ane_memory_and_solo_budget_helpers() {
+            assert_eq!(
+                estimated_ane_memory_bytes(Some("ane-fp16-s1024")),
+                ANE_FP16_FOOTPRINT_BYTES
+            );
+            assert_eq!(
+                estimated_ane_memory_bytes(Some("ane-int8-s1024")),
+                ANE_INT8_FOOTPRINT_BYTES
+            );
+            assert_eq!(estimated_ane_memory_bytes(Some("native-gpu")), 0);
+            assert_eq!(estimated_ane_memory_bytes(None), 0);
+            assert_eq!(
+                estimated_policy_memory_bytes(AnePrefillPolicy::Auto),
+                ANE_FP16_FOOTPRINT_BYTES
+            );
+            assert_eq!(
+                estimated_policy_memory_bytes(AnePrefillPolicy::Int8),
+                ANE_INT8_FOOTPRINT_BYTES
+            );
+            assert_eq!(estimated_policy_memory_bytes(AnePrefillPolicy::Off), 0);
+            assert_eq!(PREFERRED_SOLO_WINDOW_CHUNKS, 8);
         }
     }
 }

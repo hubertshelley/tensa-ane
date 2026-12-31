@@ -6,18 +6,30 @@ mod bench;
 mod dual_bench;
 mod dual_lane;
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use axum::{Router, response::Html, routing::get};
 use clap::{Parser, Subcommand, ValueEnum};
 use tensa_qwen4::core::ReasoningEffort;
-use tensa_qwen4_ane::{AnePrefillFactory, AnePrefillPolicy};
-use tensa_server::host::{
-    AdapterRegistration, CapabilityGroup, HostError, HostRegistrationContext, ModelAdapter,
-    StudioPanelDescriptor, TensaHost,
+use tensa_qwen4_ane::{AnePrefillFactory, AnePrefillPolicy, PREFERRED_SOLO_WINDOW_CHUNKS};
+use tensa_runtime::RuntimeConfig;
+use tensa_server::{
+    host::{
+        AdapterRegistration, CapabilityGroup, HostError, HostRegistrationContext, ModelAdapter,
+        StudioPanelDescriptor, TensaHost,
+    },
+    registry::{EndpointRecord, EndpointRegistryGuard, discover_endpoints_in},
 };
 use tensa_server_builtins::Qwen4;
+
+const GIB: u64 = 1024 * 1024 * 1024;
+const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 
 use crate::dual_lane::{
     DualLaneConfig, DualLaneQwen4, scheduler::DEFAULT_ANE_MIN_TOKENS,
@@ -98,6 +110,23 @@ enum Command {
         /// Optional path to `chat_template.jinja`.
         #[arg(long)]
         chat_template: Option<PathBuf>,
+        /// Optional explicit GPU memory budget in GiB (defaults to `tensa-runtime`'s adaptive
+        /// unified-memory guard budget).
+        #[arg(long)]
+        memory_budget_gib: Option<u64>,
+        /// Idle TTL in seconds before automatically unloading the resident model.
+        #[arg(long, default_value_t = 300)]
+        keep_alive_s: u64,
+        /// Optional Unix Domain Socket path for zero-port local `tensa` CLI discovery (defaults
+        /// to `~/.tensa/daemon.sock` unless `--no-uds` or `--allow-multiple` is set).
+        #[arg(long)]
+        uds: Option<PathBuf>,
+        /// Disable the default local Unix Domain Socket listener.
+        #[arg(long)]
+        no_uds: bool,
+        /// Allow launching a second server alongside an already-running local `tensa` daemon.
+        #[arg(long)]
+        allow_multiple: bool,
     },
     /// Run 40-layer prefill throughput, cooperative StreamSession budget, and parity benchmarks.
     Bench {
@@ -173,9 +202,10 @@ impl ModelAdapter for LegacyAneStudioPanelAdapter {
                     "<!doctype html><html><body style='font-family:ui-sans-serif,system-ui;\
                      padding:24px;background:#0f1117;color:#e6edf3'>\
                      <h2>tensa-ane Direct IOSurface Accelerator (Single-Actor Mode)</h2>\
-                     <p>Policy: <code>{policy}</code></p>\
+                     <p>Policy: <code>{policy}</code> &middot; Solo Budget: \
+                     <code>{PREFERRED_SOLO_WINDOW_CHUNKS} chunks (4,096 tok)</code></p>\
                      <p>Re-launch with <code>--dual-lane=true</code> (default) for live dual-lane \
-                     telemetry and concurrent ANE||GPU execution.</p>\
+                     telemetry, unified-memory guard dashboard, and concurrent ANE||GPU execution.</p>\
                      </body></html>"
                 ))
             }),
@@ -187,6 +217,60 @@ impl ModelAdapter for LegacyAneStudioPanelAdapter {
         );
         Ok(reg)
     }
+}
+
+async fn is_endpoint_reachable(record: &EndpointRecord) -> bool {
+    #[cfg(unix)]
+    if let Some(ref raw_uds) = record.uds_path {
+        let p = Path::new(raw_uds);
+        if p.exists()
+            && tokio::time::timeout(PROBE_TIMEOUT, tokio::net::UnixStream::connect(p))
+                .await
+                .is_ok_and(|r| r.is_ok())
+        {
+            return true;
+        }
+    }
+    let host_port = record
+        .url
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .split('/')
+        .next()
+        .unwrap_or("");
+    if host_port.is_empty() {
+        return false;
+    }
+    tokio::time::timeout(PROBE_TIMEOUT, tokio::net::TcpStream::connect(host_port))
+        .await
+        .is_ok_and(|r| r.is_ok())
+}
+
+async fn ensure_no_duplicate_serve_in(endpoints_dir: &Path, allow_multiple: bool) -> Result<()> {
+    let candidates = discover_endpoints_in(endpoints_dir, "tensa");
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let mut live: Vec<EndpointRecord> = Vec::new();
+    for (path, record) in candidates {
+        if is_endpoint_reachable(&record).await {
+            live.push(record);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    if live.is_empty() || allow_multiple {
+        return Ok(());
+    }
+    let summary = live
+        .iter()
+        .map(|r| format!("pid={} url={} model={}", r.pid, r.url, r.model))
+        .collect::<Vec<_>>()
+        .join("; ");
+    bail!(
+        "a local tensa server is already running ({summary}); refusing to launch a second \
+         20+ GiB server (pass --allow-multiple to override)"
+    );
 }
 
 #[tokio::main]
@@ -220,7 +304,28 @@ async fn main() -> Result<()> {
             config,
             tokenizer,
             chat_template,
+            memory_budget_gib,
+            keep_alive_s,
+            uds,
+            no_uds,
+            allow_multiple,
         } => {
+            ensure_no_duplicate_serve_in(&EndpointRegistryGuard::default_dir(), allow_multiple)
+                .await?;
+            let uds_path = if no_uds {
+                None
+            } else if let Some(explicit) = uds {
+                Some(explicit)
+            } else if allow_multiple {
+                None
+            } else {
+                Some(EndpointRegistryGuard::default_uds_path())
+            };
+            let runtime_cfg = RuntimeConfig {
+                memory_budget_bytes: memory_budget_gib.map(|g| g.saturating_mul(GIB)),
+                default_keep_alive: Duration::from_secs(keep_alive_s),
+                ..RuntimeConfig::default()
+            };
             let studio = tensa_studio::router(None).await;
             let host = if dual_lane {
                 tracing::info!(
@@ -230,6 +335,8 @@ async fn main() -> Result<()> {
                     max_concurrency,
                     max_gpu_sessions,
                     ple_disk,
+                    keep_alive_s,
+                    uds = ?uds_path,
                     "starting tensa-ane in Plan B dual-lane mode (1 ANE High-Speed Lane || N GPU Regular Lanes)"
                 );
                 let adapter = DualLaneQwen4::new(DualLaneConfig {
@@ -246,6 +353,7 @@ async fn main() -> Result<()> {
                     default_effort: reasoning_effort.into(),
                 });
                 TensaHost::builder()
+                    .runtime(runtime_cfg)
                     .register(adapter)
                     .optional_fallback(studio)
                     .build()
@@ -254,6 +362,8 @@ async fn main() -> Result<()> {
                 tracing::info!(
                     model_id = %model_id,
                     ane_policy = %ane_prefill,
+                    keep_alive_s,
+                    uds = ?uds_path,
                     "starting tensa-ane in single-actor builtin Qwen4 mode"
                 );
                 let mut qwen = Qwen4::new(model_id.clone(), model_dir)
@@ -273,6 +383,7 @@ async fn main() -> Result<()> {
                     qwen = qwen.prefill_accelerator(Arc::new(AnePrefillFactory::new(ane_prefill)));
                 }
                 TensaHost::builder()
+                    .runtime(runtime_cfg)
                     .register(qwen)
                     .register(LegacyAneStudioPanelAdapter {
                         policy: ane_prefill,
@@ -285,7 +396,7 @@ async fn main() -> Result<()> {
             let result = tensa_server::serve_with_shutdown(
                 host.router(),
                 bind,
-                None,
+                uds_path,
                 host.capabilities().to_vec(),
                 model_id,
                 host.shutdown_signal(),
@@ -325,5 +436,76 @@ async fn main() -> Result<()> {
             decode_tokens,
             short_prefill_len,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::PathBuf};
+
+    use tensa_server::registry::EndpointRecord;
+    use tokio::net::TcpListener;
+    use uuid::Uuid;
+
+    use super::ensure_no_duplicate_serve_in;
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_temp_dir(label: &str) -> Result<TempDirGuard, std::io::Error> {
+        let dir = std::env::temp_dir().join(format!("tensa-ane-{label}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        Ok(TempDirGuard(dir))
+    }
+
+    #[tokio::test]
+    async fn test_duplicate_serve_guard_prunes_stale_and_blocks_live_listener() -> anyhow::Result<()>
+    {
+        let tmp = make_temp_dir("dup-guard")?;
+        let stale_path = tmp.0.join("tensa-999991.json");
+        let stale = EndpointRecord {
+            schema_version: 1,
+            service: "tensa".to_owned(),
+            pid: 999_991,
+            url: "http://127.0.0.1:1".to_owned(),
+            model: "qwen4".to_owned(),
+            variant: "native".to_owned(),
+            capabilities: vec!["chat".to_owned()],
+            managed_by: "external".to_owned(),
+            started_at_unix_s: 1,
+            uds_path: None,
+        };
+        fs::write(&stale_path, serde_json::to_vec(&stale)?)?;
+
+        // Stale unreachable record is pruned automatically and does not block launch.
+        ensure_no_duplicate_serve_in(&tmp.0, false).await?;
+        assert!(!stale_path.exists());
+
+        // Live TCP listener blocks duplicate launch unless `--allow-multiple` is set.
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let live_path = tmp.0.join("tensa-999992.json");
+        let live = EndpointRecord {
+            schema_version: 1,
+            service: "tensa".to_owned(),
+            pid: 999_992,
+            url: format!("http://{addr}"),
+            model: "qwen4".to_owned(),
+            variant: "native".to_owned(),
+            capabilities: vec!["chat".to_owned()],
+            managed_by: "external".to_owned(),
+            started_at_unix_s: 2,
+            uds_path: None,
+        };
+        fs::write(&live_path, serde_json::to_vec(&live)?)?;
+
+        assert!(ensure_no_duplicate_serve_in(&tmp.0, false).await.is_err());
+        ensure_no_duplicate_serve_in(&tmp.0, true).await?;
+        assert!(live_path.exists());
+        Ok(())
     }
 }

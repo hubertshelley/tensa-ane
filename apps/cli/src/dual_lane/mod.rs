@@ -8,21 +8,26 @@ pub mod scheduler;
 use std::{
     any::Any,
     collections::BTreeMap,
+    fmt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use axum::{Json, Router, response::Html, routing::get};
+use serde::Serialize;
 use serde_json::{Value, json};
 use tensa_qwen4::{
     core::ReasoningEffort,
     engine::{DefaultBackend, ModelLoadOptions, PrefillAcceleratorFactory, Qwen4Model},
     tokenizer::{GuidanceFactory, Qwen4Tokenizer},
 };
-use tensa_qwen4_ane::{AnePrefillFactory, AnePrefillPolicy};
+use tensa_qwen4_ane::{
+    AnePrefillFactory, AnePrefillPolicy, estimated_ane_memory_bytes, estimated_policy_memory_bytes,
+};
+use tensa_qwen4_backend::Backend as _;
 use tensa_runtime::{
     LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, ModelManager,
-    Result as RuntimeResult, RuntimeError,
+    Result as RuntimeResult, RuntimeError, RuntimeStatus,
 };
 use tensa_server::{
     chat_metrics::ChatCounters,
@@ -35,8 +40,144 @@ use tensa_server::{
 
 use self::{
     chat::DualLaneChatBackend,
-    scheduler::{DualLaneHandle, DualLaneMetrics, DualLaneScheduler},
+    scheduler::{DualLaneHandle, DualLaneMetrics, DualLaneScheduler, DualLaneSnapshot},
 };
+
+/// Lock-free-once-initialized lazy holder for [`Qwen4Tokenizer`] mirroring upstream `tensa`
+/// (`#270`) so `tensa-ane serve` boots instantly with zero idle tokenizer parsing cost.
+#[derive(Clone)]
+pub(super) struct LazyTokenizer {
+    inner: Arc<LazyTokenizerInner>,
+}
+
+struct LazyTokenizerInner {
+    tokenizer_path: PathBuf,
+    chat_template_path: Option<PathBuf>,
+    ready: OnceLock<Qwen4Tokenizer>,
+    init_lock: Mutex<()>,
+}
+
+impl fmt::Debug for LazyTokenizer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LazyTokenizer")
+            .field("loaded", &self.inner.ready.get().is_some())
+            .field("tokenizer_path", &self.inner.tokenizer_path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LazyTokenizer {
+    pub(super) fn from_files(tokenizer_path: PathBuf, chat_template_path: Option<PathBuf>) -> Self {
+        Self {
+            inner: Arc::new(LazyTokenizerInner {
+                tokenizer_path,
+                chat_template_path,
+                ready: OnceLock::new(),
+                init_lock: Mutex::new(()),
+            }),
+        }
+    }
+
+    pub(super) fn try_get(&self) -> Option<Qwen4Tokenizer> {
+        self.inner.ready.get().cloned()
+    }
+
+    pub(super) fn get_or_init(&self) -> Result<Qwen4Tokenizer, String> {
+        if let Some(tok) = self.inner.ready.get() {
+            return Ok(tok.clone());
+        }
+        let _guard = self
+            .inner
+            .init_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tok) = self.inner.ready.get() {
+            return Ok(tok.clone());
+        }
+        let tok = Qwen4Tokenizer::from_files(
+            &self.inner.tokenizer_path,
+            self.inner.chat_template_path.as_deref(),
+        )
+        .map_err(|err| {
+            format!(
+                "failed to load tokenizer {}: {err}",
+                self.inner.tokenizer_path.display()
+            )
+        })?;
+        let _ = self.inner.ready.set(tok.clone());
+        Ok(tok)
+    }
+
+    pub(super) async fn get_or_init_async(&self) -> Result<Qwen4Tokenizer, String> {
+        if let Some(tok) = self.try_get() {
+            return Ok(tok);
+        }
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.get_or_init())
+            .await
+            .map_err(|err| format!("tokenizer initialization task failed: {err}"))?
+    }
+}
+
+/// Lock-free-once-initialized lazy holder for [`GuidanceFactory`] so building the 248k-token
+/// `llguidance` `TokTrie` is deferred until the first structured-output request arrives (`#270`).
+#[derive(Clone)]
+pub(super) struct LazyGuidance {
+    inner: Arc<LazyGuidanceInner>,
+}
+
+struct LazyGuidanceInner {
+    tokenizer_path: PathBuf,
+    ready: OnceLock<Option<GuidanceFactory>>,
+}
+
+impl fmt::Debug for LazyGuidance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LazyGuidance")
+            .field("loaded", &self.inner.ready.get().is_some())
+            .field("tokenizer_path", &self.inner.tokenizer_path)
+            .finish()
+    }
+}
+
+impl LazyGuidance {
+    pub(super) fn from_tokenizer_path(tokenizer_path: PathBuf) -> Self {
+        Self {
+            inner: Arc::new(LazyGuidanceInner {
+                tokenizer_path,
+                ready: OnceLock::new(),
+            }),
+        }
+    }
+
+    pub(super) fn get_or_init(&self) -> Option<GuidanceFactory> {
+        self.inner
+            .ready
+            .get_or_init(|| {
+                GuidanceFactory::from_tokenizer_file(&self.inner.tokenizer_path, None)
+                    .inspect_err(|err| {
+                        tracing::warn!(
+                            path = %self.inner.tokenizer_path.display(),
+                            error = %err,
+                            "structured output guidance factory unavailable"
+                        );
+                    })
+                    .ok()
+            })
+            .clone()
+    }
+
+    pub(super) async fn get_or_init_async(&self) -> Option<GuidanceFactory> {
+        if let Some(existing) = self.inner.ready.get() {
+            return existing.clone();
+        }
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || this.get_or_init())
+            .await
+            .ok()
+            .flatten()
+    }
+}
 
 /// Configuration for [`DualLaneQwen4`].
 #[derive(Debug, Clone)]
@@ -104,6 +245,17 @@ impl LoadedModel for LoadedDualLaneEngine {
                 "ane_min_tokens".to_owned(),
                 info.ane_min_tokens.to_string(),
             );
+            meta.insert(
+                "solo_budget_chunks".to_owned(),
+                info.solo_window_chunks.to_string(),
+            );
+            let ane_bytes = estimated_ane_memory_bytes(Some(info.accelerator.as_str()));
+            if ane_bytes > 0 {
+                meta.insert(
+                    "ane_memory_mib".to_owned(),
+                    (ane_bytes / (1024 * 1024)).to_string(),
+                );
+            }
             if info.mtp_available {
                 meta.insert("mtp".to_owned(), format!("k{}", info.mtp_draft_depth));
             }
@@ -140,6 +292,7 @@ impl ModelLoader for DualLaneEngineLoader {
             .as_ref()
             .map(|f| Arc::clone(f) as Arc<dyn PrefillAcceleratorFactory<DefaultBackend>>);
 
+        let alloc_before = self.backend.current_allocated_bytes();
         let model = Arc::new(
             Qwen4Model::<DefaultBackend>::from_dir_on_with_accelerator(
                 Arc::clone(&self.backend),
@@ -152,6 +305,15 @@ impl ModelLoader for DualLaneEngineLoader {
                 reason: err.to_string(),
             })?,
         );
+        let alloc_after = self.backend.current_allocated_bytes();
+        let gpu_delta = u64::try_from(alloc_after.saturating_sub(alloc_before)).unwrap_or(u64::MAX);
+        let base_gpu_floor = if model.has_disk_ple() {
+            20u64 << 30
+        } else {
+            32u64 << 30
+        };
+        let ane_bytes = estimated_ane_memory_bytes(model.prefill_accelerator_name());
+        let actual_memory_bytes = gpu_delta.max(base_gpu_floor).saturating_add(ane_bytes);
 
         let scheduler = DualLaneScheduler::spawn(
             model,
@@ -167,7 +329,7 @@ impl ModelLoader for DualLaneEngineLoader {
 
         Ok(Box::new(LoadedDualLaneEngine {
             scheduler,
-            memory_bytes: desc.estimated_bytes,
+            memory_bytes: actual_memory_bytes,
             capabilities: vec![ModelCapability::Chat],
         }))
     }
@@ -184,9 +346,11 @@ impl HealthContributor for DualLaneHealthContributor {
     fn enrich_health(&self, body: &mut serde_json::Map<String, Value>) {
         let loaded = self.manager.try_acquire_if_ready(&self.model_id).is_some();
         let snap = self.metrics.snapshot();
+        let mem = MemoryTelemetrySnapshot::from_status(&self.manager.status());
         body.insert("loaded".into(), Value::Bool(loaded));
         body.insert("scheduler".into(), json!("dual-lane"));
         body.insert("dual_lane".into(), json!(snap));
+        body.insert("memory".into(), json!(mem));
     }
 }
 
@@ -274,18 +438,8 @@ impl ModelAdapter for DualLaneQwen4 {
     ) -> Result<AdapterRegistration, HostError> {
         let tok_path = self.resolved_tokenizer_path();
         let tpl_path = self.resolved_chat_template_path();
-        let tokenizer =
-            Qwen4Tokenizer::from_files(&tok_path, tpl_path.as_deref()).map_err(|err| {
-                self.source.invalid(format!(
-                    "failed to load tokenizer {}: {err}",
-                    tok_path.display()
-                ))
-            })?;
-        let guidance = GuidanceFactory::from_tokenizer_file(&tok_path, None)
-            .inspect_err(|err| {
-                tracing::warn!(error = %err, "structured output guidance factory unavailable");
-            })
-            .ok();
+        let tokenizer = LazyTokenizer::from_files(tok_path.clone(), tpl_path);
+        let guidance = LazyGuidance::from_tokenizer_path(tok_path);
 
         let factory = (self.cfg.ane_policy != AnePrefillPolicy::Off)
             .then(|| Arc::new(AnePrefillFactory::new(self.cfg.ane_policy)));
@@ -306,11 +460,13 @@ impl ModelAdapter for DualLaneQwen4 {
             factory,
             metrics: Arc::clone(&metrics),
         };
-        let estimated_bytes = if self.cfg.ple_disk {
+        let base_bytes = if self.cfg.ple_disk {
             21u64 << 30
         } else {
             33u64 << 30
         };
+        let estimated_bytes =
+            base_bytes.saturating_add(estimated_policy_memory_bytes(self.cfg.ane_policy));
         let mut reg = self.source.register(
             ctx,
             "qwen4",
@@ -344,7 +500,7 @@ impl ModelAdapter for DualLaneQwen4 {
             manager: ctx.models.clone(),
             metrics: Arc::clone(&metrics),
         }));
-        reg.root_router = Some(build_studio_ext_router(metrics));
+        reg.root_router = Some(build_studio_ext_router(metrics, ctx.models.clone()));
         reg.studio_panels.push(
             StudioPanelDescriptor::new("ane", "ANE Dual-Lane", "cpu", "/studio/ext/ane")
                 .map_err(|err| HostError::InvalidConfiguration(err.to_string()))?
@@ -355,14 +511,56 @@ impl ModelAdapter for DualLaneQwen4 {
     }
 }
 
-fn build_studio_ext_router(metrics: Arc<DualLaneMetrics>) -> Router {
+/// Live OS and GPU unified-memory telemetry surfaced from `tensa-runtime 0.21` (`#265`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MemoryTelemetrySnapshot {
+    device_name: String,
+    device_allocated_bytes: u64,
+    tracked_model_bytes: u64,
+    recommended_working_set_bytes: u64,
+    effective_budget_bytes: Option<u64>,
+    system_available_bytes: Option<u64>,
+    system_wired_bytes: Option<u64>,
+    memory_pressure: Option<String>,
+}
+
+impl MemoryTelemetrySnapshot {
+    fn from_status(status: &RuntimeStatus) -> Self {
+        Self {
+            device_name: status.device_name.clone(),
+            device_allocated_bytes: status.device_allocated_bytes,
+            tracked_model_bytes: status.tracked_model_bytes,
+            recommended_working_set_bytes: status.recommended_max_working_set_bytes,
+            effective_budget_bytes: status.effective_budget_bytes,
+            system_available_bytes: status.system_available_bytes,
+            system_wired_bytes: status.system_wired_bytes,
+            memory_pressure: status.memory_pressure.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StudioAneMetricsResponse {
+    #[serde(flatten)]
+    dual_lane: DualLaneSnapshot,
+    memory: MemoryTelemetrySnapshot,
+}
+
+fn build_studio_ext_router(metrics: Arc<DualLaneMetrics>, manager: ModelManager) -> Router {
     let metrics_json = Arc::clone(&metrics);
     Router::new()
         .route(
             "/studio/ext/ane/metrics",
             get(move || {
                 let m = Arc::clone(&metrics_json);
-                async move { Json(m.snapshot()) }
+                let mgr = manager.clone();
+                async move {
+                    let dual_lane = m.snapshot();
+                    let memory = MemoryTelemetrySnapshot::from_status(&mgr.status());
+                    Json(StudioAneMetricsResponse { dual_lane, memory })
+                }
             }),
         )
         .route(
@@ -388,6 +586,8 @@ const STUDIO_PANEL_HTML: &str = r#"<!doctype html>
   .badge { font-size:11px; padding:2px 8px; border-radius:999px; font-weight:600; }
   .idle { background:#1f2937; color:#9ca3af; }
   .busy { background:#064e3b; color:#34d399; }
+  .warn { background:#78350f; color:#fbbf24; }
+  .crit { background:#7f1d1d; color:#f87171; }
   .row { display:flex; justify-content:space-between; padding:6px 0; border-bottom:1px solid #21262d; font-size:13px; }
   .row:last-child { border-bottom:none; }
   .k { color:#8b949e; }
@@ -402,6 +602,7 @@ const STUDIO_PANEL_HTML: &str = r#"<!doctype html>
       <h2>ANE High-Speed Lane <span id="ane-badge" class="badge idle">IDLE</span></h2>
       <div class="row"><span class="k">Accelerator</span><span class="v" id="accelerator">-</span></div>
       <div class="row"><span class="k">Policy / Threshold</span><span class="v" id="policy">-</span></div>
+      <div class="row"><span class="k">Solo Window Budget</span><span class="v" id="solo-budget">-</span></div>
       <div class="row"><span class="k">FIFO Queue Depth</span><span class="v" id="ane-q">0</span></div>
       <div class="row"><span class="k">ANE-Routed Requests</span><span class="v" id="ane-req">0</span></div>
       <div class="row"><span class="k">Avg ANE Prefill</span><span class="v" id="ane-tps">0 tok/s</span></div>
@@ -418,8 +619,22 @@ const STUDIO_PANEL_HTML: &str = r#"<!doctype html>
       <div class="row"><span class="k">Generated Tokens</span><span class="v" id="gen-tot">0</span></div>
       <div class="row"><span class="k">Avg Decode Rate</span><span class="v" id="dec-tps">0 tok/s</span></div>
     </div>
+    <div class="card">
+      <h2>Unified Memory Guard <span id="mem-badge" class="badge idle">N/A</span></h2>
+      <div class="row"><span class="k">Device</span><span class="v" id="mem-dev">-</span></div>
+      <div class="row"><span class="k">Safe Available</span><span class="v" id="mem-avail">-</span></div>
+      <div class="row"><span class="k">Global Wired</span><span class="v" id="mem-wired">-</span></div>
+      <div class="row"><span class="k">GPU Allocated</span><span class="v" id="mem-gpu">-</span></div>
+      <div class="row"><span class="k">Tracked Resident</span><span class="v" id="mem-tracked">-</span></div>
+      <div class="row"><span class="k">Effective Budget</span><span class="v" id="mem-budget">-</span></div>
+      <div class="row"><span class="k">Working Set</span><span class="v" id="mem-ws">-</span></div>
+    </div>
   </div>
 <script>
+function fmtGiB(bytes) {
+  if (bytes === null || bytes === undefined) return '-';
+  return (bytes / (1024 * 1024 * 1024)).toFixed(2) + ' GiB';
+}
 async function refresh() {
   try {
     const r = await fetch('/studio/ext/ane/metrics', { cache: 'no-store' });
@@ -433,6 +648,7 @@ async function refresh() {
     gpuBadge.className = 'badge ' + (d.gpuActiveSessions > 0 ? 'busy' : 'idle');
     document.getElementById('accelerator').textContent = d.accelerator;
     document.getElementById('policy').textContent = d.policy + ' / >= ' + d.aneMinTokens + ' tok';
+    document.getElementById('solo-budget').textContent = d.soloWindowChunks > 0 ? (d.soloWindowChunks + ' chunks (' + (d.soloWindowChunks * 512) + ' tok)') : '-';
     document.getElementById('ane-q').textContent = d.aneQueueDepth;
     document.getElementById('ane-req').textContent = d.aneRoutedRequests;
     document.getElementById('ane-tps').textContent = d.aneAvgPrefillTokPerSec.toFixed(1) + ' tok/s';
@@ -445,6 +661,20 @@ async function refresh() {
     document.getElementById('req-tot').textContent = d.requestsTotal + ' (' + d.inFlightRequests + ' in-flight)';
     document.getElementById('gen-tot').textContent = d.generatedTokensTotal;
     document.getElementById('dec-tps').textContent = d.decodeTokensPerSecond.toFixed(1) + ' tok/s';
+    if (d.memory) {
+      const m = d.memory;
+      const p = (m.memoryPressure || 'n/a').toLowerCase();
+      const mb = document.getElementById('mem-badge');
+      mb.textContent = p.toUpperCase();
+      mb.className = 'badge ' + (p === 'normal' ? 'busy' : (p === 'warning' ? 'warn' : (p === 'critical' ? 'crit' : 'idle')));
+      document.getElementById('mem-dev').textContent = m.deviceName || '-';
+      document.getElementById('mem-avail').textContent = fmtGiB(m.systemAvailableBytes);
+      document.getElementById('mem-wired').textContent = fmtGiB(m.systemWiredBytes);
+      document.getElementById('mem-gpu').textContent = fmtGiB(m.deviceAllocatedBytes);
+      document.getElementById('mem-tracked').textContent = fmtGiB(m.trackedModelBytes);
+      document.getElementById('mem-budget').textContent = fmtGiB(m.effectiveBudgetBytes);
+      document.getElementById('mem-ws').textContent = fmtGiB(m.recommendedWorkingSetBytes);
+    }
   } catch (_) {}
 }
 refresh();
@@ -453,3 +683,24 @@ setInterval(refresh, 1000);
 </body>
 </html>
 "#;
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{LazyGuidance, LazyTokenizer};
+
+    #[tokio::test]
+    async fn test_lazy_tokenizer_and_guidance_defer_disk_io_until_first_use() {
+        let missing = PathBuf::from("/nonexistent/tensa-ane-test/tokenizer.json");
+        let tok = LazyTokenizer::from_files(missing.clone(), None);
+        let guide = LazyGuidance::from_tokenizer_path(missing);
+
+        assert!(tok.try_get().is_none());
+        // Calling async init on a missing file fails cleanly without panicking and remains
+        // retryable on subsequent calls.
+        assert!(tok.get_or_init_async().await.is_err());
+        assert!(tok.try_get().is_none());
+        assert!(guide.get_or_init_async().await.is_none());
+    }
+}
