@@ -20,6 +20,7 @@ futures-util.workspace = true
 half.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tensa-core.workspace = true
 tensa-qwen4.workspace = true
 tensa-qwen4-ane.workspace = true
 tensa-qwen4-backend.workspace = true

@@ -105,6 +105,8 @@ pub struct DualLaneMetrics {
     pub ane_min_tokens: usize,
     /// Active accelerator identifier once weights have loaded (`"native-gpu"` if off/unloaded).
     accelerator_name: RwLock<String>,
+    /// Preferred solo cooperative prefill window budget (in 512-token chunks).
+    solo_window_chunks: AtomicUsize,
     /// Live low-level ANE hardware lane telemetry from `tensa-qwen4-ane`.
     pub ane_telemetry: Arc<AneLaneTelemetry>,
     /// Standard `tensa-server` chat counters for `/metrics` and `HostControl::metrics()`.
@@ -142,6 +144,7 @@ impl DualLaneMetrics {
             policy,
             ane_min_tokens,
             accelerator_name: RwLock::new("loading".to_owned()),
+            solo_window_chunks: AtomicUsize::new(0),
             ane_telemetry,
             chat_counters,
             ane_routed_requests: AtomicU64::new(0),
@@ -156,11 +159,13 @@ impl DualLaneMetrics {
         }
     }
 
-    /// Updates the reported active accelerator identifier after model initialization.
-    pub fn set_accelerator_name(&self, name: impl Into<String>) {
+    /// Updates the reported active accelerator identifier and preferred solo budget after load.
+    pub fn set_accelerator_info(&self, name: impl Into<String>, solo_window_chunks: usize) {
         if let Ok(mut guard) = self.accelerator_name.write() {
             *guard = name.into();
         }
+        self.solo_window_chunks
+            .store(solo_window_chunks, Ordering::Relaxed);
     }
 
     /// Returns the currently recorded accelerator identifier.
@@ -189,6 +194,7 @@ impl DualLaneMetrics {
             policy: self.policy.to_string(),
             accelerator: self.accelerator_name(),
             ane_min_tokens: self.ane_min_tokens,
+            solo_window_chunks: self.solo_window_chunks.load(Ordering::Relaxed),
             ane_lane_busy: ane_hw.ane_busy || self.ane_worker_active.load(Ordering::Relaxed),
             ane_queue_depth: self.ane_queue_depth.load(Ordering::Relaxed),
             ane_routed_requests: self.ane_routed_requests.load(Ordering::Relaxed),
@@ -234,6 +240,8 @@ pub struct DualLaneSnapshot {
     pub accelerator: String,
     /// Minimum aligned ANE prefix threshold in tokens.
     pub ane_min_tokens: usize,
+    /// Preferred cooperative solo prefill window budget in 512-token chunks (`0` while unloaded).
+    pub solo_window_chunks: usize,
     /// Whether the ANE High-Speed Lane is actively executing a prefill.
     pub ane_lane_busy: bool,
     /// Number of heavy prefill requests waiting in the ANE FIFO queue.
@@ -286,6 +294,8 @@ pub struct DualLaneEngineInfo {
     pub ane_unit_tokens: usize,
     /// Minimum ANE prefix threshold in tokens.
     pub ane_min_tokens: usize,
+    /// Preferred cooperative solo prefill window budget (in 512-token chunks).
+    pub solo_window_chunks: usize,
 }
 
 /// Streaming event emitted from the dual-lane scheduler back to async HTTP/SSE handlers.
@@ -468,7 +478,8 @@ impl DualLaneScheduler {
             .prefill_accelerator_name()
             .unwrap_or("native-gpu")
             .to_owned();
-        metrics.set_accelerator_name(accel_name.clone());
+        let solo_window_chunks = model.prefill_accelerator_solo_window_chunks();
+        metrics.set_accelerator_info(accel_name.clone(), solo_window_chunks);
         let ane_unit_tokens = infer_ane_unit_tokens(model.prefill_accelerator_name());
         let eos_ids = Arc::new(model.config().all_eos_token_ids());
         let info = Arc::new(DualLaneEngineInfo {
@@ -481,6 +492,7 @@ impl DualLaneScheduler {
             ple_disk: model.has_disk_ple(),
             ane_unit_tokens,
             ane_min_tokens,
+            solo_window_chunks,
         });
 
         let queue_cap = max_active_gpu_sessions.max(8).saturating_mul(4);

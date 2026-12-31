@@ -11,6 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use half::bf16;
+use tensa_core::format_gib;
 use tensa_qwen4::{
     core::SamplingParams,
     engine::{
@@ -96,9 +97,22 @@ pub fn run_bench(args: &BenchArgs) -> Result<()> {
     )?;
     let load_s = t_load.elapsed().as_secs_f64();
     let active = model.prefill_accelerator_name().unwrap_or("native-gpu");
+    let solo_budget = model.prefill_accelerator_solo_window_chunks();
+    let mem_summary = model.ctx().memory_telemetry().map_or_else(
+        || "telemetry=n/a".to_owned(),
+        |t| {
+            format!(
+                "avail={}, wired={}, pressure={}",
+                format_gib(t.available_bytes),
+                format_gib(t.wired_bytes),
+                t.pressure
+            )
+        },
+    );
     println!(
         "=== 40-Layer Qwen4 Standalone tensa-ane Benchmark (policy={}, active={active}, \
-         device={}, load={load_s:.2}s, ple_disk={}, has_mtp={}) ===",
+         solo_budget={solo_budget}, device={}, load={load_s:.2}s, ple_disk={}, has_mtp={}, \
+         {mem_summary}) ===",
         args.policy,
         model.ctx().device_name(),
         model.has_disk_ple(),

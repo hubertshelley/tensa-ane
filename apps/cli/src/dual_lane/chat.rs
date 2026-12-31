@@ -31,9 +31,8 @@ use tensa_qwen4::{
         ResponseConstraint, SamplingParams, ToolCall, ToolDefinition,
     },
     tokenizer::{
-        GuidanceFactory, IncrementalDecoder, Qwen4Tokenizer, StreamDelta, StreamEventParser,
-        ToolParamSchemas, assistant_prefill_has_content, extract_tool_param_types,
-        guidance::OwnedGrammarDriver,
+        IncrementalDecoder, Qwen4Tokenizer, StreamDelta, StreamEventParser, ToolParamSchemas,
+        assistant_prefill_has_content, extract_tool_param_types, guidance::OwnedGrammarDriver,
     },
 };
 use tensa_runtime::{AcquireOptions, ModelLease, ModelManager, ModelSnapshot, RuntimeError};
@@ -47,7 +46,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use uuid::Uuid;
 
 use super::{
-    LoadedDualLaneEngine,
+    LazyGuidance, LazyTokenizer, LoadedDualLaneEngine,
     scheduler::{DualLaneEvent, DualLaneHandle, DualLaneMetrics, DualLaneRequest},
 };
 
@@ -60,21 +59,21 @@ const MAX_TOOLS: usize = 128;
 pub struct DualLaneChatBackend {
     model_id: String,
     manager: ModelManager,
-    tokenizer: Qwen4Tokenizer,
-    guidance: Option<GuidanceFactory>,
+    tokenizer: LazyTokenizer,
+    guidance: LazyGuidance,
     metrics: Arc<DualLaneMetrics>,
     concurrency: Arc<Semaphore>,
     default_effort: ReasoningEffort,
 }
 
 impl DualLaneChatBackend {
-    /// Creates a new chat backend backed by on-demand `manager` leases.
+    /// Creates a new chat backend backed by on-demand `manager` leases and lazy tokenizer/guidance.
     #[must_use]
-    pub fn new(
+    pub(super) fn new(
         model_id: String,
         manager: ModelManager,
-        tokenizer: Qwen4Tokenizer,
-        guidance: Option<GuidanceFactory>,
+        tokenizer: LazyTokenizer,
+        guidance: LazyGuidance,
         metrics: Arc<DualLaneMetrics>,
         max_concurrency: usize,
         default_effort: ReasoningEffort,
@@ -88,6 +87,13 @@ impl DualLaneChatBackend {
             concurrency: Arc::new(Semaphore::new(max_concurrency.max(1))),
             default_effort,
         }
+    }
+
+    async fn get_tokenizer(&self) -> Result<Qwen4Tokenizer, Response> {
+        self.tokenizer
+            .get_or_init_async()
+            .await
+            .map_err(|msg| api_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg))
     }
 
     async fn acquire_engine(
@@ -130,15 +136,16 @@ impl DualLaneChatBackend {
         Ok((handle, lease, permit))
     }
 
-    fn build_grammar(
+    async fn build_grammar(
         &self,
+        tokenizer: &Qwen4Tokenizer,
         constraint: Option<&ResponseConstraint>,
         starts_in_thinking: bool,
     ) -> Result<Option<OwnedGrammarDriver>, Response> {
         let Some(constraint) = constraint else {
             return Ok(None);
         };
-        let Some(factory) = &self.guidance else {
+        let Some(factory) = self.guidance.get_or_init_async().await else {
             return Err(json_bad_request(
                 "structured output guidance is unavailable for this tokenizer",
             ));
@@ -147,7 +154,7 @@ impl DualLaneChatBackend {
             .create_matcher(constraint)
             .map_err(|err| json_bad_request(format!("invalid response_format constraint: {err}")))?;
         let activate_after = if starts_in_thinking {
-            self.tokenizer.token_id("</think>")
+            tokenizer.token_id("</think>")
         } else {
             None
         };
@@ -896,14 +903,21 @@ impl ChatBackend for DualLaneChatBackend {
             Ok(c) => c,
             Err(msg) => return json_bad_request(msg),
         };
+        let tokenizer = match self.get_tokenizer().await {
+            Ok(t) => t,
+            Err(resp) => return resp,
+        };
         let effort = resolve_effort(req.reasoning_effort, req.enable_thinking, self.default_effort);
         let starts_in_thinking =
             effort.thinking_enabled() && !assistant_prefill_has_content(&messages);
-        let grammar = match self.build_grammar(constraint.as_ref(), starts_in_thinking) {
+        let grammar = match self
+            .build_grammar(&tokenizer, constraint.as_ref(), starts_in_thinking)
+            .await
+        {
             Ok(g) => g,
             Err(resp) => return resp,
         };
-        let encoded = match self.tokenizer.encode_chat_with_checkpoints(
+        let encoded = match tokenizer.encode_chat_with_checkpoints(
             &messages,
             &req.tools,
             effort,
@@ -938,7 +952,7 @@ impl ChatBackend for DualLaneChatBackend {
         let tool_schemas: ToolParamSchemas = extract_tool_param_types(&req.tools);
         let parser = StreamEventParser::new(starts_in_thinking, stop_sequences)
             .with_tool_schemas(tool_schemas);
-        let decoder = IncrementalDecoder::new(self.tokenizer.clone());
+        let decoder = IncrementalDecoder::new(tokenizer);
         let completion_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
         let created = unix_timestamp();
         let model_name = req.model;
@@ -1112,7 +1126,11 @@ impl ChatBackend for DualLaneChatBackend {
             Ok(p) => p,
             Err(msg) => return json_bad_request(msg),
         };
-        let prompt_ids = match self.tokenizer.encode(&req.prompt) {
+        let tokenizer = match self.get_tokenizer().await {
+            Ok(t) => t,
+            Err(resp) => return resp,
+        };
+        let prompt_ids = match tokenizer.encode(&req.prompt) {
             Ok(ids) if !ids.is_empty() => ids,
             Ok(_) => return json_bad_request("prompt encoded to zero tokens"),
             Err(err) => return json_bad_request(format!("tokenizer encode failed: {err}")),
@@ -1139,7 +1157,7 @@ impl ChatBackend for DualLaneChatBackend {
         let guard = RequestGuard::new(cancel, Arc::clone(&self.metrics), lease, permit);
         let completion_id = format!("cmpl-{}", Uuid::new_v4().simple());
         let created = unix_timestamp();
-        let mut decoder = IncrementalDecoder::new(self.tokenizer.clone());
+        let mut decoder = IncrementalDecoder::new(tokenizer);
 
         if req.stream {
             let model_name = req.model;
@@ -1305,10 +1323,11 @@ impl ChatBackend for DualLaneChatBackend {
         };
         let starts_in_thinking =
             effort.thinking_enabled() && !assistant_prefill_has_content(&messages);
-        let encoded = match self
-            .tokenizer
-            .encode_chat_with_checkpoints(&messages, &tools, effort, true)
-        {
+        let tokenizer = match self.get_tokenizer().await {
+            Ok(t) => t,
+            Err(resp) => return resp,
+        };
+        let encoded = match tokenizer.encode_chat_with_checkpoints(&messages, &tools, effort, true) {
             Ok(e) => e,
             Err(err) => return json_bad_request(format!("chat template render failed: {err}")),
         };
@@ -1336,7 +1355,7 @@ impl ChatBackend for DualLaneChatBackend {
         let tool_schemas = extract_tool_param_types(&tools);
         let parser = StreamEventParser::new(starts_in_thinking, stop_sequences)
             .with_tool_schemas(tool_schemas);
-        let decoder = IncrementalDecoder::new(self.tokenizer.clone());
+        let decoder = IncrementalDecoder::new(tokenizer);
 
         if req.stream {
             return build_anthropic_sse(
@@ -1470,10 +1489,11 @@ impl ChatBackend for DualLaneChatBackend {
             Some("disabled") => ReasoningEffort::Off,
             _ => self.default_effort,
         };
-        match self
-            .tokenizer
-            .encode_chat_with_checkpoints(&messages, &tools, effort, true)
-        {
+        let tokenizer = match self.get_tokenizer().await {
+            Ok(t) => t,
+            Err(resp) => return resp,
+        };
+        match tokenizer.encode_chat_with_checkpoints(&messages, &tools, effort, true) {
             Ok(encoded) => Json(json!({ "input_tokens": encoded.token_ids.len() })).into_response(),
             Err(err) => json_bad_request(format!("token counting failed: {err}")),
         }
