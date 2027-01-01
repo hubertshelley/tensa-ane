@@ -820,6 +820,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "dirs"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3e8aa94d75141228480295a7d0e7feb620b1a5ad9f12bc40be62411e38cce4e"
+dependencies = [
+ "dirs-sys",
+]
+
+[[package]]
+name = "dirs-sys"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e01a3366d27ee9890022452ee61b2b63a67e6f13f58900b651ff5665f0bb1fab"
+dependencies = [
+ "libc",
+ "option-ext",
+ "redox_users",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "dispatch2"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1795,6 +1816,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "libredox"
+version = "0.1.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "61ff90caf6077a803a240f62fdbe88645a890bbca49ef8174c3cb0404362171d"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "libsqlite3-sys"
 version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2286,6 +2316,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "option-ext"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
+
+[[package]]
 name = "outref"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2609,6 +2645,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
  "bitflags 2.13.2",
+]
+
+[[package]]
+name = "redox_users"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
+dependencies = [
+ "libredox",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3380,6 +3426,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "clap",
  "flume",
  "futures-util",
@@ -3387,6 +3434,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tensa-core",
+ "tensa-llada3-live",
+ "tensa-metal",
  "tensa-qwen4",
  "tensa-qwen4-ane",
  "tensa-qwen4-backend",
@@ -3414,9 +3463,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-core"
-version = "0.21.0"
+version = "0.21.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df2fda361677890a7fcf90a83e7327494b3302ddfebae8dfe1567ce2322b08d6"
+checksum = "992652071bd134b0ce8e80c08ebf15560032513842e3916b35758dcd6db20a64"
 dependencies = [
  "blake3",
  "half",
@@ -3535,10 +3584,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "tensa-metal"
-version = "0.20.1"
+name = "tensa-llada3-live"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c836b1a123b6ae3040fae448dde126884bda1d493e33088fa2f07549cf1493aa"
+checksum = "481d24e46b352ecd0b7791365fce114a2fefa824496d34433163dbee80d133f7"
+dependencies = [
+ "half",
+ "rand",
+ "realfft",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tensa-core",
+ "tensa-metal",
+ "tensa-ops",
+ "thiserror 2.0.24",
+ "tokenizers 0.23.2",
+ "tracing",
+]
+
+[[package]]
+name = "tensa-metal"
+version = "0.20.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beb0e3ca14037562f1b8c8e607b4a929bb8a30c6aaee8723c80ea457aaf68fcb"
 dependencies = [
  "blake3",
  "block2",
@@ -3553,9 +3622,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-metal-build"
-version = "0.20.1"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f43dfbf57ce45edea63e2fd7bf55e58f5f47af598b3bae3020401fc7154b29a"
+checksum = "6d4b0b618f37e7010cbe5814b3084c22a3ab79c7c6ed75ef7cb4a981663d00a1"
 
 [[package]]
 name = "tensa-nn"
@@ -3571,9 +3640,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-ops"
-version = "0.20.1"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7d72e36d1a527ffd42599ff06d8575fe9fff610d7436b0e8a2dce2a3978575b"
+checksum = "d4110c4bb1e8bb94458776fef0c0d5fec02faa2cbff23ff56314349076c2d73e"
 dependencies = [
  "half",
  "rayon",
@@ -3581,6 +3650,7 @@ dependencies = [
  "serde_json",
  "tensa-core",
  "tensa-cpu",
+ "tensa-cuda",
  "tensa-metal",
  "tensa-metal-build",
 ]
@@ -3603,9 +3673,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-qwen4"
-version = "0.20.1"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0dad87cd6f070c7e3440bfd8ec53a2c10209930805b571d050768eee5bd61d2a"
+checksum = "b6550f406668a33bc738c4cc91f5ce5af159783facfa9b6c192507da9394dcc8"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3645,9 +3715,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-qwen4-backend"
-version = "0.20.1"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62303a34ccac28168207e215560ab3135387d7bd864b818ec4b7bfd245c6129b"
+checksum = "038b40cdefcb9f10bdf1de62d7ccc82a2f30d0d8ccfd1f53c0b739d1b274bbb6"
 dependencies = [
  "half",
  "safetensors",
@@ -3657,6 +3727,7 @@ dependencies = [
  "tensa-cuda",
  "tensa-metal",
  "tensa-metal-build",
+ "tensa-ops",
  "thiserror 2.0.24",
  "tracing",
 ]
@@ -3679,9 +3750,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-server"
-version = "0.20.1"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73d836ce0d7219588a7fe1744d45a67d287c65443cf84eb5cb2bbf8bfe598aa0"
+checksum = "f8ec23f56d55f578cc6ab19d1b5ddac9faf809a3bd243f4a0b1ac77211b2de75"
 dependencies = [
  "async-trait",
  "axum",
@@ -3704,14 +3775,15 @@ dependencies = [
 
 [[package]]
 name = "tensa-server-builtins"
-version = "0.20.1"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "802fb7cec1c0b504c052ddc439ca33f11587b4dbde53ecc3f74562d7544814d4"
+checksum = "501f97cc021ea966b24f2a9ee94bdf5115d3e7d0ca760e83f20eeab04245ccb8"
 dependencies = [
  "anyhow",
  "arc-swap",
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "blake3",
  "flume",
  "futures-util",
@@ -3723,6 +3795,7 @@ dependencies = [
  "serde_json",
  "tensa",
  "tensa-core",
+ "tensa-llada3-live",
  "tensa-qwen4",
  "tensa-runtime",
  "tensa-server",
@@ -3736,16 +3809,24 @@ dependencies = [
 
 [[package]]
 name = "tensa-studio"
-version = "0.20.1"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "209c427dd120fdc3c62a3ff2ac6c435a2d3d598cbcdcbcafb60f36e0f1f005ca"
+checksum = "a468819fcad67eaa47157768e281efc6e4938120ec3f7786d567a3e9260eb1d3"
 dependencies = [
  "axum",
+ "dirs",
+ "futures-util",
  "mime_guess",
+ "rusqlite",
  "rust-embed",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.24",
  "tokio",
  "tower-http",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

@@ -360,7 +360,8 @@ mod macos_impl {
         let mut v = Vec::with_capacity(surfaces.len());
         for surf in surfaces {
             v.push(
-                DirectZeroCopySurface::from_surface(surf, ctx).map_err(EngineError::InvalidInput)?,
+                DirectZeroCopySurface::from_surface(surf, ctx)
+                    .map_err(EngineError::InvalidInput)?,
             );
         }
         Ok(v)
@@ -505,9 +506,9 @@ mod macos_impl {
             let qwen4_remaining = qwen4_weight_bytes.saturating_sub(tel.device_allocated_bytes);
             let metal_needed = qwen4_remaining.saturating_add(ANE_METAL_BUFFER_BYTES);
             return match eff {
-                AnePrefillPolicy::Off => {
-                    Err(EngineError::InvalidConfig("ANE prefill disabled".to_owned()))
-                }
+                AnePrefillPolicy::Off => Err(EngineError::InvalidConfig(
+                    "ANE prefill disabled".to_owned(),
+                )),
                 AnePrefillPolicy::Fp16 => {
                     mem_policy
                         .check_alloc(
@@ -587,9 +588,9 @@ mod macos_impl {
         }
 
         match eff {
-            AnePrefillPolicy::Off => {
-                Err(EngineError::InvalidConfig("ANE prefill disabled".to_owned()))
-            }
+            AnePrefillPolicy::Off => Err(EngineError::InvalidConfig(
+                "ANE prefill disabled".to_owned(),
+            )),
             AnePrefillPolicy::Fp16 => Ok(WeightMode::Fp16),
             AnePrefillPolicy::Int8 => Ok(WeightMode::Int8),
             AnePrefillPolicy::Auto => {
@@ -614,7 +615,9 @@ mod macos_impl {
     ) -> Result<AnePrefillPolicy> {
         let eff = effective_policy(policy);
         if eff == AnePrefillPolicy::Off {
-            return Err(EngineError::InvalidConfig("ANE prefill disabled by policy".to_owned()));
+            return Err(EngineError::InvalidConfig(
+                "ANE prefill disabled by policy".to_owned(),
+            ));
         }
         let shape_ok = tc.hidden_size == D as u32
             && tc.hc_count == HC as u32
@@ -691,7 +694,12 @@ mod macos_impl {
                     &MemoryPolicy::default(),
                 )?;
                 let _ane_load_reservation = CrossProcessMemoryGuard::default()
-                    .reserve(mem_telemetry.as_ref(), mode.footprint_bytes(), "qwen4-ane", None)
+                    .reserve(
+                        mem_telemetry.as_ref(),
+                        mode.footprint_bytes(),
+                        "qwen4-ane",
+                        None,
+                    )
                     .map_err(|e| {
                         EngineError::InvalidConfig(format!(
                             "ANE cross-process memory guard rejected load: {e}"
@@ -730,7 +738,10 @@ mod macos_impl {
             f.debug_struct("HeteroAneAccelerator")
                 .field("name", &self.name)
                 .field("ane_s", &self.ane_s)
-                .field("chunks_completed", &self.chunks_completed.load(Ordering::Relaxed))
+                .field(
+                    "chunks_completed",
+                    &self.chunks_completed.load(Ordering::Relaxed),
+                )
                 .finish_non_exhaustive()
         }
     }
@@ -890,7 +901,8 @@ mod macos_impl {
             }
 
             let t_map = Instant::now();
-            let mut attn_reqs: Vec<Vec<DirectRequest>> = (0..n_layers).map(|_| Vec::new()).collect();
+            let mut attn_reqs: Vec<Vec<DirectRequest>> =
+                (0..n_layers).map(|_| Vec::new()).collect();
             let mut mlp_reqs: Vec<Vec<DirectRequest>> = (0..n_layers).map(|_| Vec::new()).collect();
             for (job, model) in jobs.iter().zip(&loaded_models) {
                 match job.kind {
@@ -985,9 +997,8 @@ mod macos_impl {
             }
 
             let residency = {
-                let mut bufs: Vec<&MetalBuffer> = Vec::with_capacity(
-                    attn_in.len() * 5 + h_window.len() + 1,
-                );
+                let mut bufs: Vec<&MetalBuffer> =
+                    Vec::with_capacity(attn_in.len() * 5 + h_window.len() + 1);
                 for zc in attn_in
                     .iter()
                     .chain(&attn_out_gdn)
@@ -1115,7 +1126,8 @@ mod macos_impl {
             }
             b.barrier()?;
             for hw in &st.h_window {
-                st.pipes.encode_zero_bytes(&mut b, hw.view(), hw.len_bytes())?;
+                st.pipes
+                    .encode_zero_bytes(&mut b, hw.view(), hw.len_bytes())?;
             }
             for zc in st
                 .attn_in
@@ -1125,8 +1137,11 @@ mod macos_impl {
                 .chain(&st.mlp_in)
                 .chain(&st.mlp_out)
             {
-                st.pipes
-                    .encode_zero_bytes(&mut b, zc.metal_view(), zc.metal_buffer().len_bytes())?;
+                st.pipes.encode_zero_bytes(
+                    &mut b,
+                    zc.metal_view(),
+                    zc.metal_buffer().len_bytes(),
+                )?;
             }
             for slot in [
                 st.scratch1024.mixed_in,

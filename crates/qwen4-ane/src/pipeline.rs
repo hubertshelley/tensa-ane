@@ -123,7 +123,9 @@ impl HeteroAneAccelerator {
         self.telemetry.set_ane_busy(true);
         let _busy_guard = AneBusyGuard(&self.telemetry);
         let st = bound_guard.as_mut().ok_or_else(|| {
-            EngineError::InvalidInput("HeteroAneAccelerator was not initialized via validate_model".to_owned())
+            EngineError::InvalidInput(
+                "HeteroAneAccelerator was not initialized via validate_model".to_owned(),
+            )
         })?;
 
         let profile = std::env::var("TENSA_ANE_PROFILE").as_deref() == Ok("1");
@@ -148,7 +150,10 @@ impl HeteroAneAccelerator {
         }
 
         let ple_layers = ctx.ple_layer_indices();
-        let disk_ple_layer = ple_layers.iter().copied().find(|&li| ctx.has_disk_ple_at(li));
+        let disk_ple_layer = ple_layers
+            .iter()
+            .copied()
+            .find(|&li| ctx.has_disk_ple_at(li));
 
         // 0. Embedding for all `w_chunks` -> FP16 [HD, ane_s] `h_window[0..w_units]`.
         // When a Disk PLE layer is present, overlap its host `pread` prefetch concurrently with
@@ -180,7 +185,8 @@ impl HeteroAneAccelerator {
         if let Some(pli) = disk_ple_layer {
             let cache_ref: &ModelCache<MetalContext> = &*cache;
             let (embed_res, ple_res) = std::thread::scope(|scope| {
-                let handle = scope.spawn(|| ctx.prefetch_disk_ple_window(pli, cache_ref, window_ids));
+                let handle =
+                    scope.spawn(|| ctx.prefetch_disk_ple_window(pli, cache_ref, window_ids));
                 let er = run_embed(st);
                 let tpj = Instant::now();
                 let pr = handle.join().map_err(|_| {

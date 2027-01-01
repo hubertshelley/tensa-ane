@@ -15,7 +15,8 @@ license = "Apache-2.0"
 [workspace.dependencies]
 anyhow = "1.0.105"
 async-trait = "0.1.92"
-axum = { version = "0.8.9", features = ["macros"] }
+axum = { version = "0.8.9", features = ["macros", "ws"] }
+base64 = "0.22.1"
 blake3 = "1.8"
 cc = "1.2"
 clap = { version = "4.6.10", features = ["derive", "env"] }
@@ -30,14 +31,15 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
 # Upstream tensa published crates (RFC-171 tiered independent SemVer; zero local path dependencies).
-tensa-core = "0.21.0"
-tensa-metal = "0.20.1"
-tensa-qwen4-backend = "0.20.1"
-tensa-qwen4 = "0.20.1"
+tensa-core = "0.21.1"
+tensa-metal = "0.20.2"
+tensa-qwen4-backend = "0.20.2"
+tensa-qwen4 = "0.20.2"
+tensa-llada3-live = "0.20.0"
 tensa-runtime = "0.21.0"
-tensa-server = { version = "0.20.1", default-features = false }
-tensa-server-builtins = { version = "0.20.1", default-features = false }
-tensa-studio = "0.20.1"
+tensa-server = { version = "0.21.0", default-features = false }
+tensa-server-builtins = { version = "0.20.2", default-features = false }
+tensa-studio = "0.20.2"
 
 # Workspace internal crates
 tensa-ane = { version = "0.1.0", path = "crates/ane" }

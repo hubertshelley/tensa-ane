@@ -127,12 +127,15 @@ impl DualLaneChatBackend {
                 api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "server_error",
-                    format!("loaded model `{}` is not a dual-lane Qwen4 engine", self.model_id),
+                    format!(
+                        "loaded model `{}` is not a dual-lane Qwen4 engine",
+                        self.model_id
+                    ),
                 )
             })?;
-        let handle = loaded.handle().map_err(|msg| {
-            api_error(StatusCode::SERVICE_UNAVAILABLE, "server_error", msg)
-        })?;
+        let handle = loaded
+            .handle()
+            .map_err(|msg| api_error(StatusCode::SERVICE_UNAVAILABLE, "server_error", msg))?;
         Ok((handle, lease, permit))
     }
 
@@ -150,9 +153,9 @@ impl DualLaneChatBackend {
                 "structured output guidance is unavailable for this tokenizer",
             ));
         };
-        let matcher = factory
-            .create_matcher(constraint)
-            .map_err(|err| json_bad_request(format!("invalid response_format constraint: {err}")))?;
+        let matcher = factory.create_matcher(constraint).map_err(|err| {
+            json_bad_request(format!("invalid response_format constraint: {err}"))
+        })?;
         let activate_after = if starts_in_thinking {
             tokenizer.token_id("</think>")
         } else {
@@ -531,9 +534,7 @@ fn parse_openai_messages(raw: Vec<OpenAiMessage>) -> Result<Vec<ChatMessage>, St
             Some(OpenAiContent::Text(s)) => s,
             Some(OpenAiContent::Parts(parts)) => {
                 if parts.len() > MAX_CONTENT_PARTS {
-                    return Err(format!(
-                        "content parts exceed maximum {MAX_CONTENT_PARTS}"
-                    ));
+                    return Err(format!("content parts exceed maximum {MAX_CONTENT_PARTS}"));
                 }
                 let mut joined = String::new();
                 for p in parts {
@@ -666,9 +667,7 @@ fn convert_anthropic_messages(
             }),
             AnthropicContent::Blocks(blocks) => {
                 if blocks.len() > MAX_CONTENT_PARTS {
-                    return Err(format!(
-                        "content blocks exceed maximum {MAX_CONTENT_PARTS}"
-                    ));
+                    return Err(format!("content blocks exceed maximum {MAX_CONTENT_PARTS}"));
                 }
                 let mut text_parts = Vec::new();
                 let mut thinking_parts = Vec::new();
@@ -907,7 +906,11 @@ impl ChatBackend for DualLaneChatBackend {
             Ok(t) => t,
             Err(resp) => return resp,
         };
-        let effort = resolve_effort(req.reasoning_effort, req.enable_thinking, self.default_effort);
+        let effort = resolve_effort(
+            req.reasoning_effort,
+            req.enable_thinking,
+            self.default_effort,
+        );
         let starts_in_thinking =
             effort.thinking_enabled() && !assistant_prefill_has_content(&messages);
         let grammar = match self
@@ -917,15 +920,11 @@ impl ChatBackend for DualLaneChatBackend {
             Ok(g) => g,
             Err(resp) => return resp,
         };
-        let encoded = match tokenizer.encode_chat_with_checkpoints(
-            &messages,
-            &req.tools,
-            effort,
-            true,
-        ) {
-            Ok(e) => e,
-            Err(err) => return json_bad_request(format!("chat template render failed: {err}")),
-        };
+        let encoded =
+            match tokenizer.encode_chat_with_checkpoints(&messages, &req.tools, effort, true) {
+                Ok(e) => e,
+                Err(err) => return json_bad_request(format!("chat template render failed: {err}")),
+            };
 
         let (handle, lease, permit) = match self.acquire_engine(&headers).await {
             Ok(v) => v,
@@ -1171,69 +1170,72 @@ impl ChatBackend for DualLaneChatBackend {
                 prompt_len,
                 false,
             );
-            let s = stream::unfold(state, |(mut rx, mut dec, guard, id, created, model, p_len, done)| async move {
-                if done {
-                    return None;
-                }
-                match rx.recv().await {
-                    Some(DualLaneEvent::Token(tok)) => {
-                        let text = dec.push(tok).unwrap_or_default();
-                        let payload = json!({
-                            "id": id,
-                            "object": "text_completion",
-                            "created": created,
-                            "model": model,
-                            "choices": [{
-                                "index": 0,
-                                "text": text,
-                                "finish_reason": Value::Null,
-                            }]
-                        });
-                        Some((
-                            Ok::<Event, Infallible>(Event::default().data(payload.to_string())),
-                            (rx, dec, guard, id, created, model, p_len, false),
-                        ))
+            let s = stream::unfold(
+                state,
+                |(mut rx, mut dec, guard, id, created, model, p_len, done)| async move {
+                    if done {
+                        return None;
                     }
-                    Some(DualLaneEvent::Done { stats, .. }) => {
-                        guard.metrics.chat_counters.record_generation(
-                            stats.prompt_tokens.max(p_len),
-                            0,
-                            stats.generated_tokens,
-                            stats.ttft_secs,
-                            stats.decode_secs,
-                            stats.finish_reason == FinishReason::Cancelled,
-                        );
-                        let tail = dec.finish().unwrap_or_default();
-                        let payload = json!({
-                            "id": id,
-                            "object": "text_completion",
-                            "created": created,
-                            "model": model,
-                            "choices": [{
-                                "index": 0,
-                                "text": tail,
-                                "finish_reason": stats.finish_reason.as_openai_str(),
-                            }]
-                        });
-                        Some((
-                            Ok::<Event, Infallible>(Event::default().data(payload.to_string())),
+                    match rx.recv().await {
+                        Some(DualLaneEvent::Token(tok)) => {
+                            let text = dec.push(tok).unwrap_or_default();
+                            let payload = json!({
+                                "id": id,
+                                "object": "text_completion",
+                                "created": created,
+                                "model": model,
+                                "choices": [{
+                                    "index": 0,
+                                    "text": text,
+                                    "finish_reason": Value::Null,
+                                }]
+                            });
+                            Some((
+                                Ok::<Event, Infallible>(Event::default().data(payload.to_string())),
+                                (rx, dec, guard, id, created, model, p_len, false),
+                            ))
+                        }
+                        Some(DualLaneEvent::Done { stats, .. }) => {
+                            guard.metrics.chat_counters.record_generation(
+                                stats.prompt_tokens.max(p_len),
+                                0,
+                                stats.generated_tokens,
+                                stats.ttft_secs,
+                                stats.decode_secs,
+                                stats.finish_reason == FinishReason::Cancelled,
+                            );
+                            let tail = dec.finish().unwrap_or_default();
+                            let payload = json!({
+                                "id": id,
+                                "object": "text_completion",
+                                "created": created,
+                                "model": model,
+                                "choices": [{
+                                    "index": 0,
+                                    "text": tail,
+                                    "finish_reason": stats.finish_reason.as_openai_str(),
+                                }]
+                            });
+                            Some((
+                                Ok::<Event, Infallible>(Event::default().data(payload.to_string())),
+                                (rx, dec, guard, id, created, model, p_len, true),
+                            ))
+                        }
+                        Some(DualLaneEvent::Error(msg)) => {
+                            guard.metrics.chat_counters.record_failure();
+                            let payload = json!({ "error": { "message": msg } });
+                            Some((
+                                Ok::<Event, Infallible>(Event::default().data(payload.to_string())),
+                                (rx, dec, guard, id, created, model, p_len, true),
+                            ))
+                        }
+                        None => Some((
+                            Ok::<Event, Infallible>(Event::default().data("[DONE]")),
                             (rx, dec, guard, id, created, model, p_len, true),
-                        ))
+                        )),
                     }
-                    Some(DualLaneEvent::Error(msg)) => {
-                        guard.metrics.chat_counters.record_failure();
-                        let payload = json!({ "error": { "message": msg } });
-                        Some((
-                            Ok::<Event, Infallible>(Event::default().data(payload.to_string())),
-                            (rx, dec, guard, id, created, model, p_len, true),
-                        ))
-                    }
-                    None => Some((
-                        Ok::<Event, Infallible>(Event::default().data("[DONE]")),
-                        (rx, dec, guard, id, created, model, p_len, true),
-                    )),
-                }
-            });
+                },
+            );
             return Sse::new(s).keep_alive(KeepAlive::default()).into_response();
         }
 
@@ -1296,11 +1298,11 @@ impl ChatBackend for DualLaneChatBackend {
                 return json_bad_request(format!("invalid Anthropic messages request: {err}"));
             }
         };
-        let (messages, tools) = match convert_anthropic_messages(req.system, req.messages, req.tools)
-        {
-            Ok(v) => v,
-            Err(msg) => return json_bad_request(msg),
-        };
+        let (messages, tools) =
+            match convert_anthropic_messages(req.system, req.messages, req.tools) {
+                Ok(v) => v,
+                Err(msg) => return json_bad_request(msg),
+            };
         let stop_sequences = match StopSpec::Multiple(req.stop_sequences).into_vec() {
             Ok(v) => v,
             Err(msg) => return json_bad_request(msg),
@@ -1327,7 +1329,8 @@ impl ChatBackend for DualLaneChatBackend {
             Ok(t) => t,
             Err(resp) => return resp,
         };
-        let encoded = match tokenizer.encode_chat_with_checkpoints(&messages, &tools, effort, true) {
+        let encoded = match tokenizer.encode_chat_with_checkpoints(&messages, &tools, effort, true)
+        {
             Ok(e) => e,
             Err(err) => return json_bad_request(format!("chat template render failed: {err}")),
         };
@@ -1359,13 +1362,7 @@ impl ChatBackend for DualLaneChatBackend {
 
         if req.stream {
             return build_anthropic_sse(
-                msg_id,
-                req.model,
-                prompt_len,
-                event_rx,
-                decoder,
-                parser,
-                guard,
+                msg_id, req.model, prompt_len, event_rx, decoder, parser, guard,
             );
         }
 
@@ -1474,16 +1471,14 @@ impl ChatBackend for DualLaneChatBackend {
         let req: AnthropicCountTokensRequest = match serde_json::from_value(body) {
             Ok(r) => r,
             Err(err) => {
-                return json_bad_request(format!(
-                    "invalid Anthropic count_tokens request: {err}"
-                ));
+                return json_bad_request(format!("invalid Anthropic count_tokens request: {err}"));
             }
         };
-        let (messages, tools) = match convert_anthropic_messages(req.system, req.messages, req.tools)
-        {
-            Ok(v) => v,
-            Err(msg) => return json_bad_request(msg),
-        };
+        let (messages, tools) =
+            match convert_anthropic_messages(req.system, req.messages, req.tools) {
+                Ok(v) => v,
+                Err(msg) => return json_bad_request(msg),
+            };
         let effort = match req.thinking.as_ref().map(|t| t.kind.as_str()) {
             Some("enabled") => ReasoningEffort::High,
             Some("disabled") => ReasoningEffort::Off,
@@ -1958,8 +1953,8 @@ fn push_anthropic_deltas(st: &mut AnthropicSseState, deltas: Vec<StreamDelta>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AnthropicContent, AnthropicContentBlock, AnthropicMessage, AnthropicSystem,
-        OpenAiContent, OpenAiMessage, SamplingOverrides, StopSpec, build_sampling_params,
+        AnthropicContent, AnthropicContentBlock, AnthropicMessage, AnthropicSystem, OpenAiContent,
+        OpenAiMessage, SamplingOverrides, StopSpec, build_sampling_params,
         convert_anthropic_messages, parse_openai_messages, resolve_effort,
     };
     use tensa_qwen4::core::ReasoningEffort;
@@ -2013,9 +2008,12 @@ mod tests {
             ReasoningEffort::Off
         );
         assert_eq!(
-            resolve_effort(Some(ReasoningEffort::Low), Some(true), ReasoningEffort::High),
+            resolve_effort(
+                Some(ReasoningEffort::Low),
+                Some(true),
+                ReasoningEffort::High
+            ),
             ReasoningEffort::Low
         );
     }
 }
-

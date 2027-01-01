@@ -320,10 +320,6 @@ fn compare_parity(
         .filter(|s| !s.is_empty())
         .filter_map(|s| s.parse::<u32>().ok())
         .collect::<Vec<_>>();
-    let matched = ref_toks
-        .iter()
-        .zip(toks)
-        .filter(|(a, b)| a == b)
-        .count();
+    let matched = ref_toks.iter().zip(toks).filter(|(a, b)| a == b).count();
     Ok((rel, max_abs, cos, matched, ref_toks.len()))
 }

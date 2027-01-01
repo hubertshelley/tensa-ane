@@ -1,6 +1,6 @@
 # tensa-ane
 
-Standalone out-of-tree Apple Silicon Direct ANE (`_ANEInMemoryModel`) + zero-copy `IOSurface` <-> `MTLBuffer NoCopy` prefill accelerator and Plan B dual-lane server for [`tensa`](https://github.com/tyrchen/tensa) (`Qwen4-35B-A3B`), built strictly against published upstream `tensa` crates (`tensa-core`/`tensa-runtime` `0.21.0`, `tensa-metal`/`tensa-qwen4`/`tensa-qwen4-backend`/`tensa-server`/`tensa-server-builtins`/`tensa-studio` `0.20.1`) without forking `tensa`.
+Standalone out-of-tree Apple Silicon Direct ANE (`_ANEInMemoryModel`) + zero-copy `IOSurface` <-> `MTLBuffer NoCopy` prefill accelerator, Plan B dual-lane server (`Qwen4-35B-A3B`), and native full-duplex `inclusionAI/LLaDA3.0-Live` speech-to-speech host for [`tensa`](https://github.com/tyrchen/tensa), built strictly against published upstream `tensa` crates (`tensa-core` `0.21.1`, `tensa-runtime`/`tensa-server` `0.21.0`, `tensa-metal`/`tensa-qwen4`/`tensa-qwen4-backend`/`tensa-server-builtins`/`tensa-studio` `0.20.2`, `tensa-llada3-live` `0.20.0`) without forking `tensa`.
 
 ## Architecture (Plan B Dual-Lane Serving)
 
@@ -20,8 +20,9 @@ Standalone out-of-tree Apple Silicon Direct ANE (`_ANEInMemoryModel`) + zero-cop
 - `crates/ane` (`tensa-ane`): Direct `AppleNeuralEngine.framework` wrapper (hardened with `@try/@catch`, `respondsToSelector:` guards, strict hex validation, `lstat`/`O_NOFOLLOW`, and per-hex `flock` staging), pure-Rust MIL 1.3 builder, and zero-copy `IOSurface` <-> `MTLBuffer` bridge.
 - `crates/qwen4-ane` (`tensa-qwen4-ane`): `#![forbid(unsafe_code)]` 40-layer Qwen4 `PrefillAccelerator` implementation using a disjoint `S=1024` `Scratch`, 3-slot zero-bubble cross-layer ping-pong, `preferred_solo_window_chunks() = 8`, unified memory guard with dynamic `fp16 -> int8` step-down, non-blocking `try_lock()` GPU fallback, and `AneLaneTelemetry`.
 - `apps/cli` (`tensa-ane`): Standalone binary offering:
-  - `tensa-ane serve`: Full OpenAI (`/v1/chat/completions`, `/v1/completions`) + Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) + Tensa Studio server with Plan B dual-lane scheduling (default; pass `--dual-lane=false` for single-actor builtin mode), lazy tokenizer/guidance, UDS + duplicate-serve guard (`--uds`, `--no-uds`, `--allow-multiple`, `--memory-budget-gib`, `--keep-alive-s`), live `GET /studio/ext/ane/metrics`, and the auto-refreshing `/studio/ext/ane` Studio monitor panel (including live Unified Memory Guard telemetry).
-  - `tensa-ane bench`: 40-layer prefill throughput, cooperative `StreamSession` budget sweep, and parity verification.
+  - `tensa-ane serve`: Full OpenAI (`/v1/chat/completions`, `/v1/completions`) + Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) + Full-Duplex `LLaDA3.0-Live` (`WS /v1/realtime/llada3`, `POST /v1/realtime/llada3/chunk`, `POST /v1/realtime/llada3/wav`) + Tensa Studio server. Pass a Qwen4 directory for Plan B dual-lane ANE+Metal serving, an `inclusionAI/LLaDA3.0-Live` directory (auto-detected via `thinker/config.json` + `talker/config.json`, supporting both ModelScope and Hugging Face local caches), or both (`<qwen4_dir> --llada3-dir <llada3_dir>`) to co-host under one unified memory manager. Includes extended 32K WS context (`--llada3-max-seq 32768`), zero-cost **Idle Silence Pause** (`--llada3-idle-pause`, 0 tok/s & 0% GPU while silent after 8 clean chunks), and **Seamless Rolling Session Rollover** (`--llada3-rollover-seq 6500`) for infinite low-latency calls. Ships built-in browser workbenches at `/studio/ext/ane` and `/studio/ext/llada3` (with Safari-hardened `Worklet4K` 16 kHz capture, adaptive noise gate, wall-clock echo guard, 24 kHz barge-in playback, and WAV testing) plus `--studio-dir` for full Tensa Studio bundles.
+  - `tensa-ane llada3`: Direct CLI runner and Apple Silicon Metal profiler for `inclusionAI/LLaDA3.0-Live` checkpoints (`--input-wav`, `--output-wav`, `--precision mixed|q4|bf16`, `--mode ar|self-spec`) and deterministic synthetic hardware benchmarks (`--synthetic tiny|canonical`).
+  - `tensa-ane bench`: 40-layer Qwen4 prefill throughput, cooperative `StreamSession` budget sweep, and parity verification.
   - `tensa-ane bench-concurrent`: Real M-series hardware benchmark for ANE 4K prefill parallel with GPU decode, GPU short prompt, and dual-4K fallback contention.
 
 ## Usage
@@ -42,4 +43,14 @@ make bench-concurrent
 
 # Launch Plan B dual-lane OpenAI + Anthropic + Tensa Studio server
 make serve SERVE_FLAGS="--bind 127.0.0.1:8080 --tokenizer /path/to/tokenizer.json"
+
+# Launch standalone LLaDA3.0-Live full-duplex voice server + built-in Web UI (http://127.0.0.1:8080)
+make serve-llada3 LLADA3_MODEL=/path/to/LLaDA3.0-Live SERVE_FLAGS="--bind 127.0.0.1:8080 --llada3-precision mixed"
+
+# Co-host Plan B Dual-Lane ANE Qwen4 + LLaDA3.0-Live in one unified server
+make serve SERVE_FLAGS="--bind 127.0.0.1:8080 --llada3-dir /path/to/LLaDA3.0-Live"
+
+# Run LLaDA3.0-Live Metal smoke test or canonical 8B synthetic latency profile (zero weights required)
+make llada3-smoke
+make llada3-bench
 ```

@@ -456,7 +456,10 @@ pub struct DualLaneScheduler {
 impl std::fmt::Debug for DualLaneScheduler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DualLaneScheduler")
-            .field("alive", &self.handle.as_ref().is_some_and(DualLaneHandle::is_alive))
+            .field(
+                "alive",
+                &self.handle.as_ref().is_some_and(DualLaneHandle::is_alive),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -697,9 +700,9 @@ fn admit_gpu_command(
             match model.new_cache(needed_ctx) {
                 Ok(c) => (req, c, 0usize, "gpu-regular-lane"),
                 Err(err) => {
-                    let _ = req
-                        .event_tx
-                        .send(DualLaneEvent::Error(format!("cache allocation failed: {err}")));
+                    let _ = req.event_tx.send(DualLaneEvent::Error(format!(
+                        "cache allocation failed: {err}"
+                    )));
                     return None;
                 }
             }
@@ -742,9 +745,9 @@ fn admit_gpu_command(
     ) {
         Ok(s) => s,
         Err(err) => {
-            let _ = req
-                .event_tx
-                .send(DualLaneEvent::Error(format!("stream session start failed: {err}")));
+            let _ = req.event_tx.send(DualLaneEvent::Error(format!(
+                "stream session start failed: {err}"
+            )));
             return None;
         }
     };
@@ -764,7 +767,9 @@ fn admit_gpu_command(
 fn finish_session(active: ActiveGpuSession, mut stats: StreamGenerationStats) {
     // Measure accurate wall-clock TTFT from request submission (including ANE prefill wait).
     stats.ttft_secs = match active.first_token_at {
-        Some(t1) => t1.saturating_duration_since(active.req.submitted_at).as_secs_f64(),
+        Some(t1) => t1
+            .saturating_duration_since(active.req.submitted_at)
+            .as_secs_f64(),
         None => active.req.submitted_at.elapsed().as_secs_f64(),
     };
     stats.prompt_tokens = active.req.prompt_ids.len();
@@ -920,9 +925,8 @@ fn run_gpu_regular_lane(
         if decode_indices.len() == 1 || has_paged {
             let idx = decode_indices[0];
             let mut sess = active.remove(idx);
-            let completely_solo = active.is_empty()
-                && pending.is_empty()
-                && !metrics.ane_telemetry.is_ane_busy();
+            let completely_solo =
+                active.is_empty() && pending.is_empty() && !metrics.ane_telemetry.is_ane_busy();
             let quantum = if completely_solo {
                 SOLO_DECODE_QUANTUM
             } else {
@@ -939,7 +943,8 @@ fn run_gpu_regular_lane(
         } else {
             // Pull all decode-ready sessions out while preserving any prefilling siblings.
             let mut decode_sessions = Vec::with_capacity(decode_indices.len());
-            let mut remaining = Vec::with_capacity(active.len().saturating_sub(decode_indices.len()));
+            let mut remaining =
+                Vec::with_capacity(active.len().saturating_sub(decode_indices.len()));
             for s in active.drain(..) {
                 if s.session.is_decode_ready() {
                     decode_sessions.push(s);
@@ -975,7 +980,10 @@ fn run_gpu_regular_lane(
                     }
                     Ok(BatchedSlotPrep::Finished(stats)) => finish_session(sess, stats),
                     Err(err) => {
-                        let _ = sess.req.event_tx.send(DualLaneEvent::Error(err.to_string()));
+                        let _ = sess
+                            .req
+                            .event_tx
+                            .send(DualLaneEvent::Error(err.to_string()));
                     }
                 }
             }
@@ -992,11 +1000,7 @@ fn run_gpu_regular_lane(
 
             metrics.observe_gpu_batch(ready.len());
             let needed_batch = u32::try_from(ready.len().max(max_active_sessions)).unwrap_or(16);
-            let needed_ctx = ready
-                .iter()
-                .map(|s| s.cache.max_ctx)
-                .max()
-                .unwrap_or(4_096);
+            let needed_ctx = ready.iter().map(|s| s.cache.max_ctx).max().unwrap_or(4_096);
             let need_realloc = batched_ws
                 .as_ref()
                 .is_none_or(|ws| ws.max_batch < needed_batch || ws.max_ctx < needed_ctx);
