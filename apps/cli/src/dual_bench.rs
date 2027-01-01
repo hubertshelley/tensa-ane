@@ -9,10 +9,7 @@
 
 use std::{
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::AtomicBool,
-    },
+    sync::{Arc, atomic::AtomicBool},
     thread,
     time::{Duration, Instant},
 };
@@ -497,17 +494,8 @@ pub fn run_dual_bench(args: &DualBenchArgs) -> Result<()> {
             let use_gate = m2.has_disk_ple();
             let gate = tel2.ple_staging_gate();
             let t0 = Instant::now();
-            let mut sess = m2.start_stream_session(
-                &p2,
-                0,
-                &mut cache,
-                &params,
-                &eos2,
-                true,
-                3,
-                false,
-                &[],
-            )?;
+            let mut sess =
+                m2.start_stream_session(&p2, 0, &mut cache, &params, &eos2, true, 3, false, &[])?;
             // First step probes ANE with `budget=4` (hits `try_lock -> WouldBlock`), then runs
             // remaining chunks on GPU regular lane (`budget=1`).
             sess.set_prefill_window_budget(4);

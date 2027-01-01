@@ -1,10 +1,14 @@
 //! Standalone `tensa-ane` host binary assembling `TensaHost`, the Plan B Dual-Lane Qwen4
 //! scheduler (`1 ANE High-Speed Lane + N GPU Regular Lanes`), out-of-tree `AnePrefillFactory`
-//! (`tensa-qwen4-ane`), and embedded `tensa-studio` without forking `tensa`.
+//! (`tensa-qwen4-ane`), native `inclusionAI/LLaDA3.0-Live` full-duplex speech-to-speech serving,
+//! and embedded `tensa-studio` without forking `tensa`.
 
 mod bench;
 mod dual_bench;
 mod dual_lane;
+mod llada3_cli;
+mod llada3_ui;
+mod llada3_ws;
 
 use std::{
     net::SocketAddr,
@@ -26,14 +30,20 @@ use tensa_server::{
     },
     registry::{EndpointRecord, EndpointRegistryGuard, discover_endpoints_in},
 };
-use tensa_server_builtins::Qwen4;
+use tensa_server_builtins::{Llada3Live, Qwen4};
+
+use crate::{
+    dual_lane::{DualLaneConfig, DualLaneQwen4, scheduler::DEFAULT_ANE_MIN_TOKENS},
+    llada3_cli::{
+        Llada3ModeArg, Llada3PrecisionArg, Llada3RunArgs, SyntheticScale, is_llada3_checkpoint_dir,
+        run_llada3,
+    },
+    llada3_ui::{Llada3StudioPanelAdapter, root_redirect_fallback},
+    llada3_ws::{DEFAULT_LLADA3_MAX_THINKER_SEQ, DEFAULT_LLADA3_ROLLOVER_SEQ},
+};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
-
-use crate::dual_lane::{
-    DualLaneConfig, DualLaneQwen4, scheduler::DEFAULT_ANE_MIN_TOKENS,
-};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum EffortArg {
@@ -57,7 +67,7 @@ impl From<EffortArg> for ReasoningEffort {
 #[derive(Debug, Parser)]
 #[command(
     name = "tensa-ane",
-    about = "Standalone Apple Silicon Direct ANE+Metal Qwen4 server and benchmark built on tensa"
+    about = "Standalone Apple Silicon Direct ANE+Metal server and benchmark for Qwen4 and LLaDA3.0-Live built on tensa"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -66,13 +76,44 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Launch an OpenAI + Anthropic + Tensa Studio server with Qwen4 ANE prefill offload.
+    /// Launch an OpenAI + Anthropic + Full-Duplex LLaDA3.0-Live + Tensa Studio server.
+    ///
+    /// Pass either a Qwen4-35B-A3B directory (with ANE prefill offload), an
+    /// `inclusionAI/LLaDA3.0-Live` directory (auto-detected via `thinker/config.json` +
+    /// `talker/config.json`), or a Qwen4 directory together with `--llada3-dir` to co-host both.
     Serve {
-        /// Path to local Qwen4-35B-A3B checkpoint directory.
-        model_dir: PathBuf,
-        /// Model ID advertised by `/v1/models`.
+        /// Path to local Qwen4-35B-A3B or `inclusionAI/LLaDA3.0-Live` checkpoint directory.
+        model_dir: Option<PathBuf>,
+        /// Optional path to local `inclusionAI/LLaDA3.0-Live` checkpoint directory (standalone or
+        /// co-hosted alongside Qwen4).
+        #[arg(long, env = "LLADA3_MODEL_DIR")]
+        llada3_dir: Option<PathBuf>,
+        /// Model ID advertised by `/v1/models` for Qwen4.
         #[arg(long, default_value = "qwen4")]
         model_id: String,
+        /// Model ID advertised for `LLaDA3.0-Live`.
+        #[arg(long, default_value = "llada3-live")]
+        llada3_model_id: String,
+        /// `LLaDA3.0-Live` weight precision (`mixed` | `q4` | `bf16`).
+        #[arg(long, value_enum, default_value_t = Llada3PrecisionArg::Mixed, env = "LLADA3_PRECISION")]
+        llada3_precision: Llada3PrecisionArg,
+        /// `LLaDA3.0-Live` Thinker decoding mode (`ar` | `self-spec`).
+        #[arg(long, value_enum, default_value_t = Llada3ModeArg::Ar, env = "LLADA3_DECODE_MODE")]
+        llada3_mode: Llada3ModeArg,
+        /// `LLaDA3.0-Live` per-session Thinker context capacity in tokens (`32768` ~= 11+ min).
+        #[arg(long, default_value_t = DEFAULT_LLADA3_MAX_THINKER_SEQ, env = "LLADA3_MAX_SEQ")]
+        llada3_max_seq: usize,
+        /// `LLaDA3.0-Live` soft rolling-compaction watermark in tokens (`6500` keeps latency < 280 ms
+        /// for infinite calls; pass `0` to disable soft rollover).
+        #[arg(long, default_value_t = DEFAULT_LLADA3_ROLLOVER_SEQ, env = "LLADA3_ROLLOVER_SEQ")]
+        llada3_rollover_seq: usize,
+        /// Pause `LLaDA3.0-Live` Thinker progression during settled digital silence (`0.0`) after
+        /// 8 clean chunks (0 token cost and 0% GPU while silent, 0 ms wake on speech).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set, env = "LLADA3_IDLE_PAUSE")]
+        llada3_idle_pause: bool,
+        /// Optional path to a compiled Tensa Studio `dist/` directory.
+        #[arg(long, env = "TENSA_STUDIO_DIR")]
+        studio_dir: Option<PathBuf>,
         /// HTTP bind address.
         #[arg(long, default_value = "127.0.0.1:8080")]
         bind: SocketAddr,
@@ -167,6 +208,41 @@ enum Command {
         /// Prompt length for concurrent GPU short-prompt lane.
         #[arg(long, default_value_t = 512)]
         short_prefill_len: usize,
+    },
+    /// Run or benchmark `inclusionAI/LLaDA3.0-Live` directly on Apple Silicon Metal.
+    Llada3 {
+        /// Path to local `inclusionAI/LLaDA3.0-Live` checkpoint directory (omit when `--synthetic` is set).
+        model_dir: Option<PathBuf>,
+        /// Run deterministic synthetic weights on Metal (`tiny` | `canonical`).
+        #[arg(long, value_enum)]
+        synthetic: Option<SyntheticScale>,
+        /// Weight precision (`mixed` | `q4` | `bf16`).
+        #[arg(long, value_enum, default_value_t = Llada3PrecisionArg::Mixed, env = "LLADA3_PRECISION")]
+        precision: Llada3PrecisionArg,
+        /// Thinker decoding mode (`ar` | `self-spec`).
+        #[arg(long, value_enum, default_value_t = Llada3ModeArg::Ar, env = "LLADA3_DECODE_MODE")]
+        mode: Llada3ModeArg,
+        /// Optional input WAV file (16 / 24 / 48 kHz PCM16 or IEEE F32).
+        #[arg(long)]
+        input_wav: Option<PathBuf>,
+        /// Optional output 24 kHz mono PCM16 WAV file path.
+        #[arg(long)]
+        output_wav: Option<PathBuf>,
+        /// Number of 400 ms duplex chunks in synthetic / no-WAV mode.
+        #[arg(long, default_value_t = 6)]
+        chunks: usize,
+        /// Trailing silence 400 ms chunks appended after `--input-wav`.
+        #[arg(long, default_value_t = 12)]
+        tail_chunks: usize,
+        /// Speaker voice name from `talker/config.json`.
+        #[arg(long, default_value = "llada_female")]
+        speaker: String,
+        /// Optional target language (`chinese` | `english`).
+        #[arg(long)]
+        language: Option<String>,
+        /// Optional system prompt override.
+        #[arg(long)]
+        system_prompt: Option<String>,
     },
 }
 
@@ -273,13 +349,37 @@ async fn ensure_no_duplicate_serve_in(endpoints_dir: &Path, allow_multiple: bool
     );
 }
 
+fn resolve_serve_targets(
+    model_dir: Option<PathBuf>,
+    llada3_dir: Option<PathBuf>,
+) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
+    let (qwen_dir, resolved_llada3) = match (model_dir, llada3_dir) {
+        (Some(dir), None) if is_llada3_checkpoint_dir(&dir) => (None, Some(dir)),
+        (Some(dir), Some(_)) if is_llada3_checkpoint_dir(&dir) => {
+            bail!(
+                "positional <model_dir> ({}) is already an LLaDA3.0-Live checkpoint; \
+                 do not also pass --llada3-dir",
+                dir.display()
+            );
+        }
+        (qwen, llada3) => (qwen, llada3),
+    };
+    if qwen_dir.is_none() && resolved_llada3.is_none() {
+        bail!(
+            "missing model directory: pass a Qwen4 or LLaDA3.0-Live checkpoint as <model_dir>, \
+             or pass --llada3-dir <PATH>"
+        );
+    }
+    Ok((qwen_dir, resolved_llada3))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
                 "tensa_ane_cli=info,tensa_qwen4_ane=info,tensa_qwen4::engine::accelerator=info,\
-                 tensa_server=info"
+                 tensa_llada3_live=info,tensa_server=info"
                     .into()
             }),
         )
@@ -291,7 +391,15 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Serve {
             model_dir,
+            llada3_dir,
             model_id,
+            llada3_model_id,
+            llada3_precision,
+            llada3_mode,
+            llada3_max_seq,
+            llada3_rollover_seq,
+            llada3_idle_pause,
+            studio_dir,
             bind,
             ane_prefill,
             dual_lane,
@@ -310,6 +418,7 @@ async fn main() -> Result<()> {
             no_uds,
             allow_multiple,
         } => {
+            let (qwen_dir, resolved_llada3_dir) = resolve_serve_targets(model_dir, llada3_dir)?;
             ensure_no_duplicate_serve_in(&EndpointRegistryGuard::default_dir(), allow_multiple)
                 .await?;
             let uds_path = if no_uds {
@@ -326,71 +435,117 @@ async fn main() -> Result<()> {
                 default_keep_alive: Duration::from_secs(keep_alive_s),
                 ..RuntimeConfig::default()
             };
-            let studio = tensa_studio::router(None).await;
-            let host = if dual_lane {
-                tracing::info!(
-                    model_id = %model_id,
-                    ane_policy = %ane_prefill,
-                    ane_threshold,
-                    max_concurrency,
-                    max_gpu_sessions,
-                    ple_disk,
-                    keep_alive_s,
-                    uds = ?uds_path,
-                    "starting tensa-ane in Plan B dual-lane mode (1 ANE High-Speed Lane || N GPU Regular Lanes)"
-                );
-                let adapter = DualLaneQwen4::new(DualLaneConfig {
-                    model_id: model_id.clone(),
-                    model_dir,
-                    tokenizer_path: tokenizer,
-                    chat_template_path: chat_template,
-                    ple_disk,
-                    ane_policy: ane_prefill,
-                    ane_min_tokens: ane_threshold,
-                    max_concurrency,
-                    max_active_gpu_sessions: max_gpu_sessions,
-                    mtp_draft_depth,
-                    default_effort: reasoning_effort.into(),
-                });
-                TensaHost::builder()
-                    .runtime(runtime_cfg)
-                    .register(adapter)
-                    .optional_fallback(studio)
-                    .build()
-                    .await?
+            let studio = if studio_dir.is_some() {
+                tensa_studio::router(studio_dir.as_deref()).await
             } else {
+                tensa_studio::embedded_router()
+            };
+            let has_qwen = qwen_dir.is_some();
+            let has_llada3 = resolved_llada3_dir.is_some();
+
+            let mut builder = TensaHost::builder().runtime(runtime_cfg);
+
+            if let Some(qdir) = qwen_dir {
+                if dual_lane {
+                    tracing::info!(
+                        model_id = %model_id,
+                        ane_policy = %ane_prefill,
+                        ane_threshold,
+                        max_concurrency,
+                        max_gpu_sessions,
+                        ple_disk,
+                        keep_alive_s,
+                        uds = ?uds_path,
+                        "mounting Qwen4 in Plan B dual-lane mode (1 ANE High-Speed Lane || N GPU Regular Lanes)"
+                    );
+                    let adapter = DualLaneQwen4::new(DualLaneConfig {
+                        model_id: model_id.clone(),
+                        model_dir: qdir,
+                        tokenizer_path: tokenizer,
+                        chat_template_path: chat_template,
+                        ple_disk,
+                        ane_policy: ane_prefill,
+                        ane_min_tokens: ane_threshold,
+                        max_concurrency,
+                        max_active_gpu_sessions: max_gpu_sessions,
+                        mtp_draft_depth,
+                        default_effort: reasoning_effort.into(),
+                    });
+                    builder = builder.register(adapter);
+                } else {
+                    tracing::info!(
+                        model_id = %model_id,
+                        ane_policy = %ane_prefill,
+                        keep_alive_s,
+                        uds = ?uds_path,
+                        "mounting Qwen4 in single-actor builtin mode"
+                    );
+                    let mut qwen = Qwen4::new(model_id.clone(), qdir)
+                        .bind(bind)
+                        .ple_disk(ple_disk)
+                        .max_concurrency(max_concurrency);
+                    if let Some(cfg) = config {
+                        qwen = qwen.config(cfg);
+                    }
+                    if let Some(tok) = tokenizer {
+                        qwen = qwen.tokenizer(tok);
+                    }
+                    if let Some(tpl) = chat_template {
+                        qwen = qwen.chat_template(tpl);
+                    }
+                    if ane_prefill != AnePrefillPolicy::Off {
+                        qwen =
+                            qwen.prefill_accelerator(Arc::new(AnePrefillFactory::new(ane_prefill)));
+                    }
+                    builder = builder
+                        .register(qwen)
+                        .register(LegacyAneStudioPanelAdapter {
+                            policy: ane_prefill,
+                        });
+                }
+            }
+
+            if let Some(ldir) = resolved_llada3_dir {
+                let precision = llada3_precision.into();
+                let decode_mode = llada3_mode.into();
                 tracing::info!(
-                    model_id = %model_id,
-                    ane_policy = %ane_prefill,
-                    keep_alive_s,
-                    uds = ?uds_path,
-                    "starting tensa-ane in single-actor builtin Qwen4 mode"
+                    model_id = %llada3_model_id,
+                    dir = %ldir.display(),
+                    precision = ?precision,
+                    decode_mode = ?decode_mode,
+                    max_thinker_seq = llada3_max_seq,
+                    rollover_seq = llada3_rollover_seq,
+                    idle_pause = llada3_idle_pause,
+                    "mounting LLaDA3.0-Live full-duplex speech-to-speech adapter (WS /v1/realtime/llada3, UI /studio/ext/llada3)"
                 );
-                let mut qwen = Qwen4::new(model_id.clone(), model_dir)
-                    .bind(bind)
-                    .ple_disk(ple_disk)
-                    .max_concurrency(max_concurrency);
-                if let Some(cfg) = config {
-                    qwen = qwen.config(cfg);
+                let adapter = Llada3Live::new(llada3_model_id.clone(), ldir)
+                    .precision(precision)
+                    .decode_mode(decode_mode);
+                builder = builder
+                    .register(adapter)
+                    .register(Llada3StudioPanelAdapter::new(
+                        llada3_model_id.clone(),
+                        precision,
+                        decode_mode,
+                        llada3_max_seq,
+                        llada3_rollover_seq,
+                        llada3_idle_pause,
+                    ));
+            }
+
+            let fallback = studio.or_else(|| {
+                if has_llada3 {
+                    Some(root_redirect_fallback("/studio/ext/llada3"))
+                } else {
+                    Some(root_redirect_fallback("/studio/ext/ane"))
                 }
-                if let Some(tok) = tokenizer {
-                    qwen = qwen.tokenizer(tok);
-                }
-                if let Some(tpl) = chat_template {
-                    qwen = qwen.chat_template(tpl);
-                }
-                if ane_prefill != AnePrefillPolicy::Off {
-                    qwen = qwen.prefill_accelerator(Arc::new(AnePrefillFactory::new(ane_prefill)));
-                }
-                TensaHost::builder()
-                    .runtime(runtime_cfg)
-                    .register(qwen)
-                    .register(LegacyAneStudioPanelAdapter {
-                        policy: ane_prefill,
-                    })
-                    .optional_fallback(studio)
-                    .build()
-                    .await?
+            });
+            let host = builder.optional_fallback(fallback).build().await?;
+
+            let model_summary = match (has_qwen, has_llada3) {
+                (true, true) => format!("{model_id}+{llada3_model_id}"),
+                (false, true) => llada3_model_id,
+                _ => model_id,
             };
 
             let result = tensa_server::serve_with_shutdown(
@@ -398,7 +553,7 @@ async fn main() -> Result<()> {
                 bind,
                 uds_path,
                 host.capabilities().to_vec(),
-                model_id,
+                model_summary,
                 host.shutdown_signal(),
             )
             .await;
@@ -436,6 +591,31 @@ async fn main() -> Result<()> {
             decode_tokens,
             short_prefill_len,
         }),
+        Command::Llada3 {
+            model_dir,
+            synthetic,
+            precision,
+            mode,
+            input_wav,
+            output_wav,
+            chunks,
+            tail_chunks,
+            speaker,
+            language,
+            system_prompt,
+        } => run_llada3(&Llada3RunArgs {
+            model_dir,
+            synthetic,
+            precision,
+            mode,
+            input_wav,
+            output_wav,
+            chunks,
+            tail_chunks,
+            speaker,
+            language,
+            system_prompt,
+        }),
     }
 }
 
@@ -447,7 +627,39 @@ mod tests {
     use tokio::net::TcpListener;
     use uuid::Uuid;
 
-    use super::ensure_no_duplicate_serve_in;
+    use super::{ensure_no_duplicate_serve_in, resolve_serve_targets};
+
+    #[test]
+    fn test_resolve_serve_targets_auto_detects_llada3_and_cohost() -> anyhow::Result<()> {
+        let qwen = make_temp_dir("qwen")?;
+        let llada = make_temp_dir("llada")?;
+        fs::create_dir_all(llada.0.join("thinker"))?;
+        fs::create_dir_all(llada.0.join("talker"))?;
+        fs::write(llada.0.join("thinker/config.json"), b"{}")?;
+        fs::write(llada.0.join("talker/config.json"), b"{}")?;
+
+        // Standalone LLaDA3.0-Live passed as positional arg is auto-detected.
+        let (q, l) = resolve_serve_targets(Some(llada.0.clone()), None)?;
+        assert!(q.is_none());
+        assert_eq!(l.as_deref(), Some(llada.0.as_path()));
+
+        // Co-hosted Qwen4 + LLaDA3.0-Live preserves both targets.
+        let (q, l) = resolve_serve_targets(Some(qwen.0.clone()), Some(llada.0.clone()))?;
+        assert_eq!(q.as_deref(), Some(qwen.0.as_path()));
+        assert_eq!(l.as_deref(), Some(llada.0.as_path()));
+
+        // Standalone Qwen4 remains unchanged.
+        let (q, l) = resolve_serve_targets(Some(qwen.0.clone()), None)?;
+        assert_eq!(q.as_deref(), Some(qwen.0.as_path()));
+        assert!(l.is_none());
+
+        // Missing both fails cleanly.
+        assert!(resolve_serve_targets(None, None).is_err());
+
+        // Duplicate LLaDA3 passed both positionally and via --llada3-dir fails cleanly.
+        assert!(resolve_serve_targets(Some(llada.0.clone()), Some(llada.0.clone())).is_err());
+        Ok(())
+    }
 
     struct TempDirGuard(PathBuf);
     impl Drop for TempDirGuard {

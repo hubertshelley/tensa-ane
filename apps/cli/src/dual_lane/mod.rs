@@ -241,10 +241,7 @@ impl LoadedModel for LoadedDualLaneEngine {
             let info = handle.info();
             meta.insert("accelerator".to_owned(), info.accelerator.clone());
             meta.insert("layers".to_owned(), info.num_layers.to_string());
-            meta.insert(
-                "ane_min_tokens".to_owned(),
-                info.ane_min_tokens.to_string(),
-            );
+            meta.insert("ane_min_tokens".to_owned(), info.ane_min_tokens.to_string());
             meta.insert(
                 "solo_budget_chunks".to_owned(),
                 info.solo_window_chunks.to_string(),
@@ -443,9 +440,10 @@ impl ModelAdapter for DualLaneQwen4 {
 
         let factory = (self.cfg.ane_policy != AnePrefillPolicy::Off)
             .then(|| Arc::new(AnePrefillFactory::new(self.cfg.ane_policy)));
-        let ane_telemetry = factory
-            .as_ref()
-            .map_or_else(|| Arc::new(tensa_qwen4_ane::AneLaneTelemetry::new()), |f| f.telemetry());
+        let ane_telemetry = factory.as_ref().map_or_else(
+            || Arc::new(tensa_qwen4_ane::AneLaneTelemetry::new()),
+            |f| f.telemetry(),
+        );
         let chat_counters = Arc::new(ChatCounters::default());
         let metrics = Arc::new(DualLaneMetrics::new(
             self.cfg.ane_policy,
@@ -467,13 +465,9 @@ impl ModelAdapter for DualLaneQwen4 {
         };
         let estimated_bytes =
             base_bytes.saturating_add(estimated_policy_memory_bytes(self.cfg.ane_policy));
-        let mut reg = self.source.register(
-            ctx,
-            "qwen4",
-            ModelCapability::Chat,
-            estimated_bytes,
-            loader,
-        )?;
+        let mut reg =
+            self.source
+                .register(ctx, "qwen4", ModelCapability::Chat, estimated_bytes, loader)?;
         reg.advertised_capabilities.push("ane-dual-lane".into());
 
         let backend = Arc::new(DualLaneChatBackend::new(
@@ -563,10 +557,7 @@ fn build_studio_ext_router(metrics: Arc<DualLaneMetrics>, manager: ModelManager)
                 }
             }),
         )
-        .route(
-            "/studio/ext/ane",
-            get(|| async { Html(STUDIO_PANEL_HTML) }),
-        )
+        .route("/studio/ext/ane", get(|| async { Html(STUDIO_PANEL_HTML) }))
 }
 
 const STUDIO_PANEL_HTML: &str = r#"<!doctype html>

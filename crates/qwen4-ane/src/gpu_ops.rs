@@ -191,7 +191,13 @@ pub(super) fn encode_routed_moe_super1024_join_inject(
     }
     batch.barrier()?;
 
-    ctx.encode_routed_moe(batch, layer_idx, SUPER_MOE_S as u32, scratch1024, slots_full)?;
+    ctx.encode_routed_moe(
+        batch,
+        layer_idx,
+        SUPER_MOE_S as u32,
+        scratch1024,
+        slots_full,
+    )?;
     batch.barrier()?;
 
     for j in 0..2 {

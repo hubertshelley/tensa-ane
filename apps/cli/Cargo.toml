@@ -1,6 +1,6 @@
 [package]
 name = "tensa-ane-cli"
-description = "Standalone Qwen4 ANE+Metal server and prefill benchmark host built on tensa"
+description = "Standalone Apple Silicon ANE+Metal server and benchmark host for Qwen4 and LLaDA3.0-Live built on tensa"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,6 +14,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
+base64.workspace = true
 clap.workspace = true
 flume.workspace = true
 futures-util.workspace = true
@@ -21,12 +22,14 @@ half.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tensa-core.workspace = true
+tensa-llada3-live.workspace = true
+tensa-metal.workspace = true
 tensa-qwen4.workspace = true
 tensa-qwen4-ane.workspace = true
 tensa-qwen4-backend.workspace = true
 tensa-runtime.workspace = true
 tensa-server.workspace = true
-tensa-server-builtins = { workspace = true, features = ["qwen4"] }
+tensa-server-builtins = { workspace = true, features = ["qwen4", "llada3-live"] }
 tensa-studio.workspace = true
 tokio.workspace = true
 tracing.workspace = true
